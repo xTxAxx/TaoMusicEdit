@@ -183,7 +183,8 @@ def probe_video(video_path: str, ffprobe_path: str = "ffprobe") -> VideoInfo:
         "-select_streams", "v:0",
         "-show_entries",
         "stream=width,height,r_frame_rate,avg_frame_rate,duration,nb_frames,"
-        "codec_name,pix_fmt,side_data_list",
+        "codec_name,pix_fmt",
+        "-show_entries", "stream_side_data=side_data_type,rotation",
         "-show_entries", "stream_tags=rotate",
         "-show_entries", "format=duration",
         "-of", "json",

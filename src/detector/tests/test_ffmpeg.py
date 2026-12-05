@@ -167,3 +167,37 @@ class TestRotationMetadata:
         frame = read_frame("x.mp4", 0.0, w, h)
         assert frame is not None
         assert frame.shape == (h, w, 3)
+
+
+class TestRotationIntegration:
+    """真实旋转元数据视频：探测尺寸、解码帧方向一致（需要 FFmpeg）。"""
+
+    @pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None,
+                        reason="需要 FFmpeg")
+    def test_rotated_video_end_to_end(self, tmp_path):
+        base = str(tmp_path / "base.mp4")
+        rot = str(tmp_path / "rot90.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=64x32:rate=10:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", base,
+        ], check=True)
+        # -display_rotation 为输入选项：读取时写入显示矩阵并流复制到输出
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-display_rotation", "90", "-i", base, "-c", "copy", rot,
+        ], check=True)
+
+        info = probe_video(rot)
+        assert info.has_video is True
+        assert info.rotation == 90
+        assert (info.width, info.height) == (32, 64)
+
+        frame = read_frame(rot, 0.2, info.width, info.height)
+        assert frame is not None and frame.shape == (64, 32, 3)
+
+        base_info = probe_video(base)
+        base_frame = read_frame(base, 0.2, base_info.width, base_info.height)
+        # 显示方向应与原帧旋转 90° 后一致（不同 FFmpeg 版本旋转符号可能相反）
+        assert (np.array_equal(np.rot90(base_frame, 1), frame)
+                or np.array_equal(np.rot90(base_frame, 3), frame))
