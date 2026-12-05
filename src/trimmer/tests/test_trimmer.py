@@ -339,6 +339,27 @@ class TestAtomicOutput:
             th.join(timeout=10)
         assert sorted(results) == ["exists", "ok"]
 
+    def test_cancel_after_generation_does_not_commit(self, tmp_path, monkeypatch):
+        # 临时文件已生成、但提交前取消：不得落地最终文件，且清理临时文件
+        import threading
+
+        t = self._trimmer(tmp_path)
+        t.output_paths = t._resolve_output_paths()
+        cancel = threading.Event()
+
+        class _Runner:
+            def run(self, args, total_duration=None, progress_cb=None, cancel_event=None):
+                with open(args[-1], "wb") as f:
+                    f.write(b"content")
+                cancel.set()  # 生成完成后、提交前置位取消
+
+        monkeypatch.setattr("trimmer.core.trimmer.FFmpegRunner", lambda: _Runner())
+        with pytest.raises(KeyboardInterrupt):
+            t._run_plans("copy", "copy", [], None, cancel)
+        out = t.output_paths["main"]
+        assert not os.path.exists(out)
+        assert [n for n in os.listdir(tmp_path) if ".part_" in n] == []
+
 
 class TestSplitAtomicity:
     """分离音视频：流预检 + 两份输出整体提交 / 回滚。"""
