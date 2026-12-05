@@ -316,6 +316,58 @@ class TestLoopbackOnly:
         assert args.port == 29620
 
 
+class TestSettingsPersistence:
+    """设置局部更新不覆盖其他分组（TM-07）。"""
+
+    @pytest.fixture()
+    def settings_path(self, tmp_path, monkeypatch):
+        from webui import settings as settings_mod
+
+        path = tmp_path / "settings.json"
+        monkeypatch.setattr(settings_mod, "SETTINGS_PATH", str(path))
+        return path
+
+    def test_partial_save_preserves_other_groups(self, settings_path):
+        from webui import settings as settings_mod
+
+        settings_mod.update({"detect_cache": {"enabled": False, "limit": 5}})
+        # 普通参数自动保存（不带 detect_cache）不应把缓存配置重置为默认
+        settings_mod.save({"detector": {"target_color": "#112233"}, "batch": {"workers": 3}})
+        saved = settings_mod.load()
+        assert saved["detect_cache"]["enabled"] is False
+        assert saved["detect_cache"]["limit"] == 5
+        assert saved["detector"]["target_color"] == "#112233"
+        assert saved["batch"]["workers"] == 3
+
+    def test_concurrent_updates_do_not_lose_groups(self, settings_path):
+        import threading
+        from webui import settings as settings_mod
+
+        def _cache():
+            for _ in range(20):
+                settings_mod.update({"detect_cache": {"enabled": False}})
+
+        def _detector():
+            for i in range(20):
+                settings_mod.update({"detector": {"color_tolerance": str(i)}})
+
+        threads = [threading.Thread(target=_cache), threading.Thread(target=_detector)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        saved = settings_mod.load()
+        assert saved["detect_cache"]["enabled"] is False
+        assert saved["detector"]["color_tolerance"] == "19"
+
+    def test_atomic_write_leaves_no_temp_files(self, settings_path):
+        from webui import settings as settings_mod
+
+        settings_mod.update({"batch": {"workers": 2}})
+        leftovers = [p.name for p in settings_path.parent.glob(".settings_*.tmp")]
+        assert leftovers == []
+
+
 class TestJobEventReplay:
     """任务事件回放缓冲：轮询端带游标增量拉取，与 SSE 同粒度。"""
 

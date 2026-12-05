@@ -1688,6 +1688,11 @@ async function resetSettings() {
     if (skipCached) skipCached.checked = false;
     const batchWorkers = document.getElementById("param-batch_workers");
     if (batchWorkers) batchWorkers.value = "0";
+    const cacheEnabled = document.getElementById("param-cache_enabled");
+    if (cacheEnabled) cacheEnabled.checked = true;
+    const cacheLimit = document.getElementById("param-cache_limit");
+    if (cacheLimit) cacheLimit.value = "0";
+    await refreshCacheConfig();
     await refreshWorkspace();
     await refreshOutput();
     updateActions();

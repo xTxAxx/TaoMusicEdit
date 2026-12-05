@@ -1135,20 +1135,23 @@ def api_detect_cache_config_get():
 
 @app.route("/api/detect-cache/config", methods=["POST"])
 def api_detect_cache_config_set():
-    """更新缓存配置（enabled / limit），写入 settings.json 持久化。"""
+    """更新缓存配置（enabled / limit），写入 settings.json 持久化。
+
+    只提交本接口负责的字段，由 settings.update 在锁内完成读改写，避免与
+    普通参数自动保存并发时互相覆盖。
+    """
     data = request.get_json(force=True, silent=True) or {}
-    s = settings_mod.load()
-    dc = s.setdefault("detect_cache", {})
+    patch: dict = {}
     if "enabled" in data:
-        dc["enabled"] = bool(data["enabled"])
+        patch["enabled"] = bool(data["enabled"])
     if "skip_cached" in data:
-        dc["skip_cached"] = bool(data["skip_cached"])
+        patch["skip_cached"] = bool(data["skip_cached"])
     if "limit" in data:
         try:
-            dc["limit"] = max(0, int(data["limit"]))
+            patch["limit"] = max(0, int(data["limit"]))
         except (TypeError, ValueError):
             return jsonify({"ok": False, "message": "条目上限必须是不小于 0 的整数"}), 400
-    saved = settings_mod.save(s)
+    saved = settings_mod.update({"detect_cache": patch})
     # 立即按新上限收缩（调小时淘汰最旧条目）
     limit = saved["detect_cache"]["limit"]
     if limit > 0:

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(_BASE, "settings.json")
-_LOCK = threading.Lock()
+#: 读改写需在同一临界区内完成（可重入：update 内部会调用读取逻辑）
+_LOCK = threading.RLock()
 
 #: detector 参数默认值（与前端 static/js/params.js 的 default 保持一致）
 DEFAULT_DETECTOR = {
@@ -104,24 +106,53 @@ def _merge(base: dict, data: dict) -> dict:
     return base
 
 
-def load() -> dict:
-    """读取设置；配置文件不存在或损坏时返回默认值。"""
-    with _LOCK:
-        try:
-            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return defaults()
+def _load_unlocked() -> dict:
+    """在持锁状态下读取设置；文件缺失或损坏时返回默认值。"""
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return defaults()
     return _merge(defaults(), data)
 
 
-def save(data: dict) -> dict:
-    """保存设置（先合并再落盘），返回实际写入的内容。"""
-    merged = _merge(defaults(), data)
+def _write_unlocked(data: dict) -> None:
+    """在持锁状态下原子写入设置文件（同目录临时文件 + replace）。"""
+    directory = os.path.dirname(SETTINGS_PATH) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".settings_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load() -> dict:
+    """读取设置；配置文件不存在或损坏时返回默认值。"""
     with _LOCK:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(merged, f, ensure_ascii=False, indent=2)
+        return _load_unlocked()
+
+
+def update(patch: dict) -> dict:
+    """加锁读取现有设置、应用局部更新并原子替换文件，返回更新后的完整设置。
+
+    未提交的分组（如普通参数自动保存时未带的 detect_cache）保持原值，
+    并发更新不同分组不会互相覆盖。
+    """
+    with _LOCK:
+        merged = _merge(_load_unlocked(), patch)
+        _write_unlocked(merged)
     return merged
+
+
+def save(data: dict) -> dict:
+    """保存设置（局部更新语义，未提供的分组保持已保存值）。"""
+    return update(data)
 
 
 def reset() -> dict:
