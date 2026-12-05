@@ -5,7 +5,11 @@ import os
 
 import pytest
 
-from trimmer.core.errors import FFmpegExecutionError
+from trimmer.core.errors import (
+    FFmpegExecutionError,
+    NoStreamError,
+    OutputExistsError,
+)
 from trimmer.core.probe import AudioStream, MediaInfo, VideoStream
 from trimmer.core.trimmer import OutputMode, Trimmer, TrimmerConfig, build_command
 
@@ -207,8 +211,9 @@ class TestAtomicOutput:
     class _FakeRunner:
         """模拟 ffmpeg：向参数末位的输出路径写入内容，可注入失败行为。"""
 
-        def __init__(self, behavior=None):
+        def __init__(self, behavior=None, barrier=None):
             self._behavior = behavior
+            self._barrier = barrier
 
         def run(self, args, total_duration=None, progress_cb=None, cancel_event=None):
             out = args[-1]
@@ -217,6 +222,8 @@ class TestAtomicOutput:
             else:
                 with open(out, "wb") as f:
                     f.write(b"out-content")
+            if self._barrier is not None:
+                self._barrier.wait(timeout=5)
 
     def _trimmer(self, tmp_path, **cfg_kw):
         video = tmp_path / "in.mp4"
@@ -228,30 +235,34 @@ class TestAtomicOutput:
         t.out_duration = 10.0
         return t
 
-    def _run_one_plan(self, tmp_path, monkeypatch, behavior=None, **cfg_kw):
-        """跑通 _build_plans → _execute 链路（单计划模式），返回最终输出路径。"""
+    def _run_one_plan(self, tmp_path, monkeypatch, behavior=None, barrier=None, **cfg_kw):
+        """跑通 _build_plans → _execute 链路（单计划模式），返回 (最终路径, 临时路径)。"""
         t = self._trimmer(tmp_path, **cfg_kw)
         t.output_paths = t._resolve_output_paths()
         monkeypatch.setattr("trimmer.core.trimmer.FFmpegRunner",
-                            lambda: self._FakeRunner(behavior))
+                            lambda: self._FakeRunner(behavior, barrier))
         (video_enc, audio_enc, hwaccel, _gpu) = ("copy", "copy", [], None)
         plans = t._build_plans(video_enc, audio_enc, hwaccel)
         assert len(plans) == 1
         out_path, tmp_path_, args, _label = plans[0]
         t._execute(out_path, tmp_path_, args, "测试", None)
-        return out_path
+        return out_path, tmp_path_
 
-    def test_tmp_path_keeps_extension(self):
-        # 临时路径在扩展名前插入 .part：ffmpeg 靠扩展名推断封装格式，不能破坏
-        assert Trimmer._tmp_path_for("/x/video_trim.mp4").endswith("video_trim.part.mp4")
-        assert Trimmer._tmp_path_for("/x/audio.m4a").endswith("audio.part.m4a")
+    def test_tmp_path_unique_keeps_extension(self):
+        # 临时路径同目录、保留扩展名，且每次执行互不相同（并发互不覆盖）
+        a = Trimmer._tmp_path_for("/x/video_trim.mp4")
+        b = Trimmer._tmp_path_for("/x/video_trim.mp4")
+        assert a != b
+        assert os.path.dirname(a) == os.path.dirname(b) == "/x"
+        assert a.endswith(".mp4") and ".part_" in os.path.basename(a)
+        assert Trimmer._tmp_path_for("/x/audio.m4a").endswith(".m4a")
 
     def test_success_renames_tmp_to_final(self, tmp_path, monkeypatch):
-        out = self._run_one_plan(tmp_path, monkeypatch)
+        out, tmp_path_ = self._run_one_plan(tmp_path, monkeypatch)
         assert os.path.isfile(out)
         with open(out, "rb") as f:
             assert f.read() == b"out-content"
-        assert not os.path.exists(Trimmer._tmp_path_for(out))
+        assert not os.path.exists(tmp_path_)
 
     def test_cancel_cleans_tmp_keeps_final(self, tmp_path, monkeypatch):
         # 中断（KeyboardInterrupt）：临时文件被清理，最终路径保持原状
@@ -266,7 +277,6 @@ class TestAtomicOutput:
         with pytest.raises(KeyboardInterrupt):
             self._run_one_plan(tmp_path, monkeypatch, behavior=_cancel_and_write)
         assert out_file.read_bytes() == b"old-final"
-        assert not os.path.exists(Trimmer._tmp_path_for(str(out_file)))
 
     def test_ffmpeg_failure_cleans_tmp(self, tmp_path, monkeypatch):
         out_file = tmp_path / "in_trim.mp4"
@@ -279,12 +289,134 @@ class TestAtomicOutput:
         with pytest.raises(FFmpegExecutionError):
             self._run_one_plan(tmp_path, monkeypatch, behavior=_fail)
         assert not os.path.exists(out_file)  # 最终路径从未被触碰
-        assert not os.path.exists(Trimmer._tmp_path_for(str(out_file)))
 
-    def test_overwrite_replaces_existing_final(self, tmp_path, monkeypatch):
+    def test_no_overwrite_without_force(self, tmp_path, monkeypatch):
+        # 关闭覆盖（默认）时，已有最终文件不会被替换
         out_file = tmp_path / "in_trim.mp4"
         out_file.write_bytes(b"old")
-        out = self._run_one_plan(tmp_path, monkeypatch)
+        with pytest.raises(OutputExistsError):
+            self._run_one_plan(tmp_path, monkeypatch)
+        assert out_file.read_bytes() == b"old"
+
+    def test_overwrite_replaces_existing_final_when_force(self, tmp_path, monkeypatch):
+        out_file = tmp_path / "in_trim.mp4"
+        out_file.write_bytes(b"old")
+        out, _tmp = self._run_one_plan(tmp_path, monkeypatch, force=True)
         with open(out, "rb") as f:
             assert f.read() == b"out-content"
-        assert not os.path.exists(Trimmer._tmp_path_for(str(out_file)))
+
+    def test_existing_part_file_untouched(self, tmp_path, monkeypatch):
+        # 用户已有名为 .part 的文件不应被裁剪任务的临时文件覆盖或删除
+        legacy_part = tmp_path / "in_trim.part.mp4"
+        legacy_part.write_bytes(b"user-data")
+        out, _tmp = self._run_one_plan(tmp_path, monkeypatch)
+        assert os.path.exists(out)
+        assert legacy_part.read_bytes() == b"user-data"
+
+    def test_concurrent_same_output_only_one_succeeds(self, tmp_path, monkeypatch):
+        # 两个任务同时准备并写入同一输出：关闭覆盖时最多一个提交成功
+        barrier = __import__("threading").Barrier(2)
+        results = []
+
+        def _attempt():
+            t = self._trimmer(tmp_path)
+            t.output_paths = t._resolve_output_paths()
+            (video_enc, audio_enc, hwaccel, _gpu) = ("copy", "copy", [], None)
+            plans = t._build_plans(video_enc, audio_enc, hwaccel)
+            out_path, tmp_path_, args, _label = plans[0]
+            monkeypatch.setattr("trimmer.core.trimmer.FFmpegRunner",
+                                lambda: self._FakeRunner(None, barrier))
+            try:
+                t._execute(out_path, tmp_path_, args, "测试", None)
+                results.append("ok")
+            except OutputExistsError:
+                results.append("exists")
+
+        threads = [__import__("threading").Thread(target=_attempt) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        assert sorted(results) == ["exists", "ok"]
+
+
+class TestSplitAtomicity:
+    """分离音视频：流预检 + 两份输出整体提交 / 回滚。"""
+
+    def _trimmer(self, tmp_path, media=None, **cfg_kw):
+        video = tmp_path / "in.mp4"
+        video.write_bytes(b"x")
+        cfg_kw.setdefault("input_path", str(video))
+        cfg_kw.setdefault("output_mode", OutputMode.SPLIT)
+        t = Trimmer(TrimmerConfig(timestamp=1.0, **cfg_kw))
+        t.input_path = os.path.abspath(str(video))
+        t.media = media if media is not None else _media()
+        t.out_duration = 10.0
+        return t
+
+    def test_split_requires_audio_stream(self, tmp_path):
+        media = MediaInfo(path="x.mp4", duration=100.0, video=_media().video,
+                          audio=None, nb_frames=3000)
+        t = self._trimmer(tmp_path, media=media)
+        with pytest.raises(NoStreamError):
+            t._check_streams()
+
+    def test_second_ffmpeg_failure_commits_nothing(self, tmp_path, monkeypatch):
+        t = self._trimmer(tmp_path)
+        t.output_paths = t._resolve_output_paths()
+        calls = {"n": 0}
+
+        class _Runner:
+            def run(self, args, total_duration=None, progress_cb=None, cancel_event=None):
+                calls["n"] += 1
+                out = args[-1]
+                if calls["n"] == 1:
+                    with open(out, "wb") as f:
+                        f.write(b"video-content")
+                else:
+                    with open(out, "wb") as f:
+                        f.write(b"partial")
+                    raise FFmpegExecutionError("第二条计划失败")
+
+        monkeypatch.setattr("trimmer.core.trimmer.FFmpegRunner", lambda: _Runner())
+        with pytest.raises(FFmpegExecutionError):
+            t._run_plans("copy", "copy", [], None)
+        # 两份最终输出均未落地，临时文件已清理
+        assert not os.path.exists(t.output_paths["video"])
+        assert not os.path.exists(t.output_paths["audio"])
+        leftovers = [n for n in os.listdir(tmp_path) if ".part_" in n]
+        assert leftovers == []
+
+    def test_second_commit_failure_rolls_back(self, tmp_path, monkeypatch):
+        t = self._trimmer(tmp_path, force=True)
+        t.output_paths = t._resolve_output_paths()
+        vout, aout = t.output_paths["video"], t.output_paths["audio"]
+        with open(vout, "wb") as f:
+            f.write(b"old-video")
+        with open(aout, "wb") as f:
+            f.write(b"old-audio")
+
+        class _Runner:
+            def run(self, args, total_duration=None, progress_cb=None, cancel_event=None):
+                with open(args[-1], "wb") as f:
+                    f.write(b"new-content")
+
+        monkeypatch.setattr("trimmer.core.trimmer.FFmpegRunner", lambda: _Runner())
+        real_replace = os.replace
+        counter = {"n": 0}
+
+        def _flaky_replace(src, dst):
+            counter["n"] += 1
+            if counter["n"] == 4:  # 第 4 次：把音频临时文件落到最终路径时失败
+                raise OSError("模拟提交失败")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr("trimmer.core.trimmer.os.replace", _flaky_replace)
+        with pytest.raises(OSError):
+            t._run_plans("copy", "copy", [], None)
+        # 已有输出恢复原字节，临时 / 备份文件均已清理
+        with open(vout, "rb") as f:
+            assert f.read() == b"old-video"
+        with open(aout, "rb") as f:
+            assert f.read() == b"old-audio"
+        assert [n for n in os.listdir(tmp_path) if ".part_" in n] == []

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Dict, List, Optional, Tuple
@@ -215,6 +216,8 @@ class Trimmer:
         self.frame: Optional[int] = None
         self.end_frame: Optional[int] = None
         self.output_paths: Dict[str, str] = {}
+        #: 用户通过 confirm_cb 同意覆盖（force=False 时也需在提交阶段落实）。
+        self._overwrite_confirmed = False
 
     # ------------------------------------------------------------------
     # 准备阶段：校验、探测、路径解析、覆盖确认
@@ -263,8 +266,12 @@ class Trimmer:
         mode = self.config.output_mode
         if mode in (OutputMode.FULL, OutputMode.VIDEO_ONLY, OutputMode.SPLIT) and not self.media.has_video:
             raise NoStreamError("输入文件中不包含视频流，无法输出视频。")
-        if mode == OutputMode.AUDIO_ONLY and not self.media.has_audio:
-            raise NoStreamError("输入文件中不包含音频流，无法输出纯音频。")
+        if mode in (OutputMode.AUDIO_ONLY, OutputMode.SPLIT) and not self.media.has_audio:
+            raise NoStreamError(
+                "输入文件中不包含音频流，无法分离音频。"
+                if mode == OutputMode.SPLIT
+                else "输入文件中不包含音频流，无法输出纯音频。"
+            )
         if mode == OutputMode.FULL and not self.media.has_audio:
             logger.warning("输入文件中不包含音频流，输出将仅包含视频。")
 
@@ -334,6 +341,8 @@ class Trimmer:
                     raise OutputExistsError(f"输出文件已存在: {out}（可使用 force=True 或 --force 覆盖）")
                 if not confirm_cb(out):
                     raise OutputExistsError(f"已取消，输出文件存在: {out}")
+                # 用户已确认覆盖：提交阶段需要按强制覆盖处理（force 配置本身未变）
+                self._overwrite_confirmed = True
 
     # ------------------------------------------------------------------
     # 编码策略
@@ -425,15 +434,38 @@ class Trimmer:
     def _run_plans(self, video_encoder: str, audio_encoder: str,
                    hwaccel_args: List[str], progress_cb,
                    cancel_event: Optional[threading.Event] = None) -> None:
+        """执行全部输出计划：先全部写入专属临时文件，再统一原子提交。
+
+        SPLIT 模式的两份输出要么一起生效、要么都不生效；任一步失败或取消
+        都会清理临时文件并保持已有输出原字节。
+        """
         plans = self._build_plans(video_encoder, audio_encoder, hwaccel_args)
-        for out_path, tmp_path, args, label in plans:
-            self._execute(out_path, tmp_path, args, label, progress_cb, cancel_event)
+        all_temps = [tmp for _out, tmp, _args, _label in plans]
+        generated: List[Tuple[str, str]] = []
+        try:
+            for out_path, tmp_path, args, label in plans:
+                if self._generate(out_path, tmp_path, args, label, progress_cb, cancel_event):
+                    generated.append((out_path, tmp_path))
+            # 提交前再次确认取消状态，避免取消后仍落盘新文件
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt("用户取消")
+            self._commit_outputs(generated)
+        except BaseException:
+            for tmp_path in all_temps:
+                self._discard_partial(tmp_path)
+            raise
 
     @staticmethod
     def _tmp_path_for(final_path: str) -> str:
-        """输出临时路径：扩展名保持不变（ffmpeg 按扩展名推断封装格式）。"""
-        base, ext = os.path.splitext(final_path)
-        return base + ".part" + ext
+        """为一次执行生成专属临时路径：同目录、保留扩展名、互不冲突。
+
+        扩展名必须保留（ffmpeg 按扩展名推断封装格式）；同目录保证后续
+        ``os.replace`` 仍为原子重命名。
+        """
+        directory = os.path.dirname(final_path) or "."
+        base = os.path.splitext(os.path.basename(final_path))[0]
+        ext = os.path.splitext(final_path)[1]
+        return os.path.join(directory, f".{base}.part_{uuid.uuid4().hex}{ext}")
 
     @staticmethod
     def _discard_partial(tmp_path: str) -> None:
@@ -445,28 +477,100 @@ class Trimmer:
         except OSError as exc:
             logger.warning("清理临时文件失败: %s（%s）", tmp_path, exc)
 
-    def _execute(self, out_path: str, tmp_path: str, args: List[str], label: str, progress_cb,
-                 cancel_event: Optional[threading.Event] = None) -> None:
-        """执行单条输出计划：ffmpeg 写入临时文件，成功后替换为最终输出。
-
-        中断 / 失败时清理临时文件——最终路径要么保持原状、要么是完整的新文件，
-        不会残留不可播放的半成品。
-        """
+    def _generate(self, out_path: str, tmp_path: str, args: List[str], label: str,
+                  progress_cb, cancel_event: Optional[threading.Event] = None) -> bool:
+        """运行一条 ffmpeg 计划写入临时文件；返回是否生成了有效内容。"""
         logger.info("正在生成%s: %s", label, out_path)
         runner = FFmpegRunner()
-        try:
-            runner.run(args, total_duration=self.out_duration, progress_cb=progress_cb,
-                       cancel_event=cancel_event)
-            if not os.path.exists(tmp_path):
-                # 流复制区间模式下双端吸附关键帧可能导不出任何内容 → 明确报错
-                if self.end_time is not None and not self.config.reencode:
-                    raise FFmpegExecutionError(self._empty_interval_message())
-                logger.warning("未检测到输出文件: %s", out_path)
-                return
+        runner.run(args, total_duration=self.out_duration, progress_cb=progress_cb,
+                   cancel_event=cancel_event)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            # 流复制区间模式下双端吸附关键帧可能导不出任何内容 → 明确报错
             if self.end_time is not None and not self.config.reencode:
-                self._check_interval_output(tmp_path)
-            # 成功才落地：原子替换最终输出（覆盖已有文件）
-            os.replace(tmp_path, out_path)
+                raise FFmpegExecutionError(self._empty_interval_message())
+            logger.warning("未检测到输出文件: %s", out_path)
+            return False
+        if self.end_time is not None and not self.config.reencode:
+            self._check_interval_output(tmp_path)
+        return True
+
+    def _commit_outputs(self, generated: List[Tuple[str, str]]) -> None:
+        """把（最终路径, 临时路径）成组提交到最终位置。
+
+        - 未强制覆盖：先用 ``O_CREAT|O_EXCL`` 原子占位，任一目标已存在则整组
+          放弃（并发任务最多一个成功），随后把临时文件替换到自己的占位文件；
+        - 强制覆盖：先备份已有最终文件，全部替换成功后才删除备份，任一步失败
+          则回滚已提交内容并恢复备份。
+        """
+        if not generated:
+            return
+        if self.config.force or self._overwrite_confirmed:
+            self._commit_force(generated)
+        else:
+            self._commit_no_overwrite(generated)
+
+    def _commit_no_overwrite(self, generated: List[Tuple[str, str]]) -> None:
+        """禁止覆盖的原子提交：独占占位 → 替换 → 失败回滚占位。"""
+        claimed: List[str] = []
+        try:
+            for out_path, _tmp in generated:
+                try:
+                    fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    raise OutputExistsError(
+                        f"输出文件已存在: {out_path}（可使用 force=True 或 --force 覆盖）"
+                    ) from None
+                except OSError as exc:
+                    raise OutputExistsError(f"无法写入输出文件 {out_path}：{exc}") from exc
+                os.close(fd)
+                claimed.append(out_path)
+            for out_path, tmp_path in generated:
+                os.replace(tmp_path, out_path)
+        except BaseException:
+            # 回滚：占位 / 已写入的最终文件都是本次新建的（此前不存在），删除即可
+            for out_path in claimed:
+                self._discard_partial(out_path)
+            for _out, tmp_path in generated:
+                self._discard_partial(tmp_path)
+            raise
+
+    def _commit_force(self, generated: List[Tuple[str, str]]) -> None:
+        """强制覆盖的原子提交：备份旧文件，全部成功后再删除备份。"""
+        records: List[Tuple[str, Optional[str]]] = []  # (最终路径, 备份路径)
+        try:
+            for out_path, tmp_path in generated:
+                backup: Optional[str] = None
+                if os.path.exists(out_path):
+                    backup = self._tmp_path_for(out_path)
+                    os.replace(out_path, backup)
+                try:
+                    os.replace(tmp_path, out_path)
+                except BaseException:
+                    if backup is not None and not os.path.exists(out_path):
+                        os.replace(backup, out_path)
+                    raise
+                records.append((out_path, backup))
+        except BaseException:
+            for out_path, backup in reversed(records):
+                try:
+                    self._discard_partial(out_path)
+                    if backup is not None and os.path.exists(backup):
+                        os.replace(backup, out_path)
+                except OSError as exc:  # 回滚尽力而为，不掩盖原始异常
+                    logger.warning("回滚输出失败: %s（%s）", out_path, exc)
+            for _out, tmp_path in generated:
+                self._discard_partial(tmp_path)
+            raise
+        for _out_path, backup in records:
+            if backup is not None:
+                self._discard_partial(backup)
+
+    def _execute(self, out_path: str, tmp_path: str, args: List[str], label: str, progress_cb,
+                 cancel_event: Optional[threading.Event] = None) -> None:
+        """执行单条输出计划（兼容入口）：写入临时文件后提交为最终输出。"""
+        try:
+            if self._generate(out_path, tmp_path, args, label, progress_cb, cancel_event):
+                self._commit_outputs([(out_path, tmp_path)])
         except BaseException:
             self._discard_partial(tmp_path)
             raise
