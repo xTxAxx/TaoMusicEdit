@@ -267,17 +267,24 @@ def detect_offset(
     if fine_step > coarse_step:
         raise ValueError("fine_step 必须不大于 coarse_step")
 
-    stats: Dict[str, int] = {"coarse": 0, "fine": 0, "precise": 0}
+    stats: Dict[str, int] = {"coarse": 0, "fine": 0, "precise": 0, "fallback": 0}
     coarse_times = _coarse_times(search_window, initial_start, coarse_step)
 
     # ---- 进度折算：按阶段权重（coarse/fine/precise），保证单调递增且最终为 1.0 ----
     W_COARSE, W_FINE, W_PRECISE = 0.25, 0.25, 0.5
+    progress_floor = 0.0  # 已报告过的最大进度：兜底 / 折算差异不得导致回退
 
     def _report(stage: str, progress: float, message: str) -> None:
+        nonlocal progress_floor
         if progress_cb is None:
             return
+        value = max(0.0, min(1.0, progress))
+        if value < progress_floor:
+            value = progress_floor
+        else:
+            progress_floor = value
         try:
-            progress_cb(stage, max(0.0, min(1.0, progress)), message)
+            progress_cb(stage, value, message)
         except Exception:  # 回调异常不应中断检测
             pass
 
@@ -306,20 +313,25 @@ def detect_offset(
             t_hit = coarse[last].timestamp
             t_next = coarse[last + 1].timestamp
     else:
-        # 兜底：粗网格未命中，整窗以 fine_step 细扫，记录最后一个命中点
-        fine_total = max(1, int(math.ceil(search_window / fine_step)))
+        # 兜底：粗网格未命中，整窗以 fine_step 细扫。
+        # 必须找到**最后**一个可观测命中段（不能遇到第一段之后就退出），
+        # 保留该段右边界，再交给细化 / 逐帧阶段定位末帧。
+        fallback_total = max(1, int(math.floor(search_window / fine_step)) + 1)
         fallback_last: Optional[float] = None
         fallback_next: float = search_window
+        boundary_found = False
         ft = 0.0
         while ft <= search_window + _EPS:
             matched = bool(probe_time(ft))
+            stats["fallback"] += 1
             if matched:
                 fallback_last = ft
-            elif fallback_last is not None:
+                fallback_next = search_window
+                boundary_found = False  # 新命中段的右边界尚未确定
+            elif fallback_last is not None and not boundary_found:
                 fallback_next = ft
-                break
-            stats["fine"] += 1
-            _report("fallback", W_COARSE + W_FINE * (stats["fine"] / fine_total),
+                boundary_found = True
+            _report("fallback", W_COARSE + W_FINE * (stats["fallback"] / fallback_total),
                     f"整窗细扫 time={ft:.2f}s -> matched={matched}")
             ft += fine_step
         if fallback_last is None:
@@ -327,14 +339,14 @@ def detect_offset(
             return OnsetResult(False, None, None, None, stats, "未检测到目标颜色")
         t_hit = max(0.0, fallback_last - fine_step)
         t_next = fallback_next
-        _report("locate", W_COARSE + W_FINE * (stats["fine"] / fine_total),
+        _report("locate", W_COARSE + W_FINE * (stats["fallback"] / fallback_total),
                 f"兜底定位粗区间 ({t_hit:.2f}, {t_next:.2f}]")
 
     assert t_hit is not None and t_next is not None
     coarse_bracket = (float(t_hit), float(t_next))
-    # 保持进度单调：正常路径（无兜底扫描 fine=0）回落为 W_COARSE，
-    # 兜底路径延续已报告的进度；fine_total 仅兜底分支赋值，这里独立计算避免未绑定
-    _report("locate", W_COARSE + W_FINE * (stats["fine"] / max(1, int(math.ceil(search_window / fine_step)))),
+    # 正常路径（无兜底扫描）回落为 W_COARSE；兜底路径延续已报告的进度。
+    # _report 内部保证进度只增不减，避免此处折算差异造成回退。
+    _report("locate", W_COARSE + W_FINE * (stats["fallback"] / max(1, int(math.floor(search_window / fine_step)) + 1)),
             f"定位粗区间 ({t_hit:.2f}, {t_next:.2f}]")
 
     # ---------------- 阶段 3：细化（找最后一个命中点） ----------------

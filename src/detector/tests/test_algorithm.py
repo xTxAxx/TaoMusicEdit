@@ -247,3 +247,61 @@ class TestOffsetValidation:
         with pytest.raises(ValueError):
             detect_offset(probe_time, scan_frames, search_window=40.0,
                           initial_start=35.0, coarse_step=5.0, fine_step=10.0)
+
+
+class TestOffsetFallbackLastSegment:
+    """粗扫未命中时的兜底：必须定位最后一段命中区域（TM-09）。"""
+
+    FPS = 10
+
+    def _run(self, regions, search_window=10.0, initial_start=10.0,
+             coarse_step=5.0, fine_step=1.0, progress_cb=None):
+        def probe_time(t: float) -> bool:
+            return any(lo <= t < hi for lo, hi in regions)
+
+        def scan_frames(t0: float, t1: float) -> List[FrameInfo]:
+            start = int(round(t0 * self.FPS))
+            end = int(round(t1 * self.FPS))
+            out = []
+            for i in range(start, end + 1):
+                ts = i / self.FPS
+                out.append(FrameInfo(i, ts, probe_time(ts)))
+            return out
+
+        return detect_offset(
+            probe_time, scan_frames,
+            search_window=search_window, initial_start=initial_start,
+            coarse_step=coarse_step, fine_step=fine_step, progress_cb=progress_cb,
+        )
+
+    def test_returns_last_segment_end(self):
+        # 两段命中 [1,2) 与 [6,7)，粗网格 0/5/10 全不命中 → 兜底应取最后一段末帧
+        res = self._run([(1.0, 2.0), (6.0, 7.0)])
+        assert res.detected is True
+        assert res.target_frame is not None
+        assert res.target_frame.frame_index == 69  # 6.9s * 10fps
+        assert res.target_frame.timestamp == pytest.approx(6.9)
+
+    def test_single_segment(self):
+        res = self._run([(1.0, 2.0)])
+        assert res.detected is True
+        assert res.target_frame.frame_index == 19  # 1.9s
+
+    def test_no_match(self):
+        res = self._run([])
+        assert res.detected is False
+        assert res.target_frame is None
+
+    def test_region_to_window_end(self):
+        res = self._run([(1.0, 999.0)])
+        assert res.detected is True
+        assert res.target_frame.frame_index == 100  # 窗口末端 10s
+
+    def test_fallback_progress_monotonic(self):
+        stages = []
+        self._run([(1.0, 2.0), (6.0, 7.0)],
+                  progress_cb=lambda s, p, m: stages.append((s, p)))
+        progresses = [p for _, p in stages]
+        assert all(b >= a for a, b in zip(progresses, progresses[1:]))
+        assert progresses[-1] == pytest.approx(1.0)
+        assert "fallback" in {s for s, _ in stages}
