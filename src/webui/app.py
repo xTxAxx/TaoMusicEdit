@@ -503,7 +503,7 @@ def _waveform_peaks(path: str, start: float, end: float, buckets: int):
         if hi[i] < lo[i]:
             peaks.append([0.0, 0.0])  # 空桶（时长不足或解码边界）
         else:
-            peaks.append([round(lo[i], 4), round(hi[i], 4)])
+            peaks.append([lo[i], hi[i]])
     return peaks
 
 

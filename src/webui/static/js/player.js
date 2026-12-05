@@ -848,6 +848,10 @@ const Player = (function () {
     waveCacheKey = key;
   }
 
+  function scaleWavePeak(peak) {
+    return Math.sign(peak) * Math.abs(peak) ** 0.2;
+  }
+
   function drawPeaks(ctx, data, W, H) {
     const dataStart = data.start, dataEnd = data.end;
     const dataSpan = dataEnd - dataStart;
@@ -872,8 +876,8 @@ const Player = (function () {
         if (p[1] > mx) mx = p[1];
       }
       if (mx < mn) continue;
-      const yTop = mid - mx * amp;
-      const yBot = mid - mn * amp;
+      const yTop = mid - scaleWavePeak(mx) * amp;
+      const yBot = mid - scaleWavePeak(mn) * amp;
       ctx.fillRect(x, yTop, 1, Math.max(1, yBot - yTop));
     }
   }
