@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -1583,16 +1584,38 @@ def _port_arg(value: str) -> int:
     return port
 
 
+def _is_loopback_host(host: str) -> bool:
+    """判断监听地址是否为本机回环（127.0.0.0/8、::1、localhost）。
+
+    本工具没有身份验证与路径授权，文件浏览 / 媒体 / 裁剪 / 设置接口都以服务进程
+    权限操作本机数据，因此默认只允许回环监听。
+    """
+    h = (host or "").strip().lower()
+    if h in ("localhost", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def _parse_args(argv=None):
     """解析启动参数；run.py 与直接运行本文件共用同一套参数。"""
     parser = argparse.ArgumentParser(description="TaoMusicEdit Web UI")
-    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="监听地址（仅支持本机回环，默认 127.0.0.1）")
     parser.add_argument("--port", type=_port_arg, default=29619, help="监听端口（默认 29619）")
     parser.add_argument(
         "--workers", type=int, default=0,
         help="批处理并发数兜底值，0 = 自动（默认；取 min(CPU 核数, 4)）",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not _is_loopback_host(args.host):
+        parser.error(
+            f"仅支持本机回环监听（127.0.0.1 / ::1 / localhost），拒绝 {args.host!r}。"
+            "如需远程访问，请先为接口增加身份验证与目录授权。"
+        )
+    return args
 
 
 def main(argv=None) -> None:

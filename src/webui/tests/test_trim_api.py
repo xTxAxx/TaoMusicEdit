@@ -298,6 +298,24 @@ class TestDetectCacheParams:
         assert p1 in entries and p2 not in entries
 
 
+class TestLoopbackOnly:
+    """非回环监听被拒绝（TM-06）。"""
+
+    def test_loopback_hosts(self):
+        for h in ("127.0.0.1", "127.1.2.3", "::1", "localhost", "LOCALHOST"):
+            assert webui_app._is_loopback_host(h) is True
+
+    def test_non_loopback_hosts_rejected(self):
+        for h in ("0.0.0.0", "192.168.1.10", "8.8.8.8", "example.com", ""):
+            assert webui_app._is_loopback_host(h) is False
+
+    def test_parse_args_rejects_non_loopback(self):
+        with pytest.raises(SystemExit):
+            webui_app._parse_args(["--host", "0.0.0.0"])
+        args = webui_app._parse_args(["--host", "127.0.0.1", "--port", "29620"])
+        assert args.port == 29620
+
+
 class TestJobEventReplay:
     """任务事件回放缓冲：轮询端带游标增量拉取，与 SSE 同粒度。"""
 
