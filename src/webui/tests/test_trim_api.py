@@ -298,6 +298,43 @@ class TestDetectCacheParams:
         entries = webui_app.list_valid_detect_cache(k1)
         assert p1 in entries and p2 not in entries
 
+    def test_skip_cached_requires_same_params(self, tmp_path, cache_db, monkeypatch):
+        # 更换目标色后勾选「跳过已缓存」必须重新检测
+        import threading
+
+        class _Job:
+            cancel_event = threading.Event()
+            file_cancel: set = set()
+
+            def publish(self, *a, **k):
+                pass
+
+        calls = []
+
+        def _fake_detect(path, overrides, progress_cb=None):
+            calls.append(overrides)
+            return {"detected": True, "frame": 1, "timestamp": 0.1,
+                    "points": [], "path": path}
+
+        monkeypatch.setattr(webui_app, "_detect_one", _fake_detect)
+        path = self._video(tmp_path)
+        params_a = {"target_color": "#F7F10F", "points": "20,20"}
+        params_b = {"target_color": "#010203", "points": "20,20"}
+
+        # 先以参数 A 建立缓存
+        webui_app.run_batch_detect(_Job(), {"files": [path], "params": params_a,
+                                            "skip_cached": False})
+        assert len(calls) == 1
+        # 参数 A：命中缓存，不重新检测
+        webui_app.run_batch_detect(_Job(), {"files": [path], "params": params_a,
+                                            "skip_cached": True})
+        assert len(calls) == 1
+        # 参数 B：缓存未命中，必须重新检测
+        result = webui_app.run_batch_detect(_Job(), {"files": [path], "params": params_b,
+                                                     "skip_cached": True})
+        assert len(calls) == 2
+        assert result["results"][0]["detected"] is True
+
 
 class TestLoopbackOnly:
     """非回环监听被拒绝（TM-06）。"""
@@ -495,6 +532,52 @@ class TestNumericParsing:
             r = client.post("/api/trim", json={
                 "path": _video(tmp_path), "output_dir": "out", "params": params})
             assert r.status_code == 400
+
+
+class TestBatchTrimCancel:
+    """单文件取消不影响同批其他文件（TM-03）。"""
+
+    def test_cancelled_file_does_not_stop_others(self, monkeypatch, tmp_path):
+        import threading
+
+        calls = []
+
+        class _Result:
+            output_files = [str(tmp_path / "o.mp4")]
+            message = "流复制（未重编码）"
+
+        def fake_build(path, params, output_dir, start_override=None):
+            return object()
+
+        def fake_run(self, progress_cb=None, confirm_cb=None, cancel_event=None):
+            calls.append(1)
+            return _Result()
+
+        class _Job:
+            def __init__(self):
+                self.cancel_event = threading.Event()
+                self.file_cancel = {1}
+
+            def publish(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(webui_app, "build_trimmer_config", fake_build)
+        monkeypatch.setattr(webui_app.Trimmer, "run", fake_run)
+        monkeypatch.setattr(webui_app, "_parallel_workers", lambda: 1)
+
+        v1 = str(tmp_path / "a.mp4")
+        v2 = str(tmp_path / "b.mp4")
+        for p in (v1, v2):
+            with open(p, "wb") as f:
+                f.write(b"x")
+        result = webui_app.run_batch_trim(_Job(), {
+            "files": [{"path": v1, "frame": 10}, {"path": v2, "frame": 20}],
+            "params": {"suffix": "_trim"},
+            "output_dir": str(tmp_path),
+        })
+        assert result["results"][0]["cancelled"] is True
+        assert result["results"][1]["ok"] is True
+        assert len(calls) == 1  # 仅第二个文件真正执行了裁剪
 
 
 class TestJobEventReplay:
