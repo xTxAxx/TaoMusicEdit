@@ -100,6 +100,7 @@ def _test_hwaccel(ffmpeg_path: str, api: str, info: VideoInfo) -> bool:
         ffmpeg_path, "-loglevel", "error",
         "-hwaccel", api,
         "-i", info.path,
+        "-map", "0:v:0",
         "-frames:v", "1", "-an", "-sn", "-dn",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
@@ -265,6 +266,7 @@ def read_frame(
         *_decode_args(hwaccel),
         "-ss", f"{ts:.6f}",
         "-i", video_path,
+        "-map", "0:v:0",
         "-frames:v", "1",
         "-an", "-sn", "-dn",
         "-f", "rawvideo",
@@ -304,6 +306,7 @@ def read_frame_range(
         "-ss", f"{max(0.0, float(start_ts)):.6f}",
         "-to", f"{max(0.0, float(end_ts)):.6f}",
         "-i", video_path,
+        "-map", "0:v:0",
         "-an", "-sn", "-dn",
         "-f", "rawvideo",
         "-pix_fmt", pix_fmt,

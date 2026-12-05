@@ -168,6 +168,20 @@ class TestRotationMetadata:
         assert frame is not None
         assert frame.shape == (h, w, 3)
 
+    def test_decode_and_probe_use_same_video_stream(self, monkeypatch):
+        # 解码与探测均选择 v:0，避免多视频流文件方向 / 内容不一致
+        seen = []
+        raw = bytes(2 * 2 * 3)
+        monkeypatch.setattr(
+            "detector.utils.ffmpeg._run",
+            lambda cmd: (seen.append(cmd), self._fake_proc({}, raw=raw))[1],
+        )
+        read_frame("x.mp4", 0.0, 2, 2)
+        read_frame_range("x.mp4", 0.0, 0.1, 2, 2)
+        for cmd in seen:
+            assert "-map" in cmd
+            assert cmd[cmd.index("-map") + 1] == "0:v:0"
+
 
 class TestRotationIntegration:
     """真实旋转元数据视频：探测尺寸、解码帧方向一致（需要 FFmpeg）。"""
