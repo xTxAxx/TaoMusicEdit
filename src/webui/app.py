@@ -21,7 +21,6 @@ import hashlib
 import ipaddress
 import json
 import os
-import queue
 import re
 import subprocess
 import sys
@@ -1507,25 +1506,31 @@ def job_events(jid):
 
     def gen():
         yield "retry: 3000\n\n"
-        for item in job.drain_queue():
-            yield sse_payload(item)
-            if item["type"] in ("done", "error", "cancelled"):
-                return
+        cursor = 0
+        last_keepalive = time.time()
         while True:
-            # 任务仍在运行时以 15s 为周期发 keepalive；任务已结束则只做 1s 的
-            # 短等待——终态事件若还在队列里，毫秒级即可取到，不会被漏掉。
-            try:
-                item = job._queue.get(timeout=15 if job.status == "running" else 1)
+            # 每个连接独立按游标消费有界回放缓冲：多个 SSE 连接互不抢事件
+            events = job.events_since(cursor)
+            for item in events:
+                cursor = item["seq"]
                 yield sse_payload(item)
                 if item["type"] in ("done", "error", "cancelled"):
                     return
-            except queue.Empty:
-                # 队列已空：若任务也已结束（如断线重连后终态事件已被上一连接消费），
-                # 结束事件流并交由前端 pollSettled 兜底确认终态，
-                # 避免 keepalive 空转、任务按钮永久卡在"运行中"。
-                if job.status != "running":
-                    break
+            if job.status != "running":
+                # 任务已结束但终态事件已被保留窗口淘汰：补发一次终态快照
+                yield sse_payload(job.terminal_event())
+                return
+            if cursor and cursor < job.earliest_seq() - 1 and job.last_progress is not None:
+                # 游标落后于保留窗口：补发最新进度快照，前端据此对齐
+                yield sse_payload({
+                    "seq": cursor, "type": "progress",
+                    "data": job.last_progress, "ts": time.time(),
+                })
+            now = time.time()
+            if now - last_keepalive >= 15:
                 yield ": keepalive\n\n"
+                last_keepalive = now
+            time.sleep(0.2)
 
     return Response(
         gen(),

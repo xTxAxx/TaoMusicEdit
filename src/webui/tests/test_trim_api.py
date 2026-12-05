@@ -397,7 +397,6 @@ class TestJobEventReplay:
         job = self._job()
         for i in range(2500):  # 超过 maxlen=2000：最早的被挤出
             job.publish("progress", {"progress": i / 2500})
-            job.drain_queue()  # 及时排空，避免 SSE 队列打满导致 put 阻塞等待
         assert len(job.recent) == 2000
         assert job.recent[0]["seq"] == 501
         assert job._ev_seq == 2500
@@ -415,3 +414,67 @@ class TestJobEventReplay:
         assert d["events"][0]["data"]["stage"] == "fine"
         # 不带 since 不附事件（SSE 断线兜底等旧调用方不受影响）
         assert "events" not in client.get("/api/jobs/job-replay").get_json()
+
+
+class TestJobEventBuffer:
+    """事件发布不阻塞、并发序号唯一（TM-11）。"""
+
+    def test_publish_never_blocks_without_consumer(self):
+        import time
+        from webui.jobs import Job
+
+        job = Job("j", "detect", "颜色检测")
+        started = time.monotonic()
+        for i in range(2500):
+            job.publish("progress", {"progress": i / 2500})
+        assert time.monotonic() - started < 5.0
+        assert job.current_seq() == 2500
+        assert len(job.recent) == 2000
+
+    def test_concurrent_publish_unique_monotonic_seq(self):
+        import threading
+        from webui.jobs import Job
+
+        job = Job("j", "batch_detect", "批量检测")
+        n_threads, per_thread = 4, 200
+
+        def _work():
+            for i in range(per_thread):
+                job.publish("progress", {"i": i})
+
+        threads = [threading.Thread(target=_work) for _ in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        seqs = [item["seq"] for item in job.recent]
+        assert len(seqs) == n_threads * per_thread
+        assert sorted(seqs) == list(range(1, n_threads * per_thread + 1))
+
+
+class TestJobRetention:
+    """终态任务按上限回收，运行中任务始终保留（TM-11）。"""
+
+    def test_prune_keeps_running_jobs(self):
+        from webui.jobs import Job, JobManager
+
+        m = JobManager()
+        running = Job("running", "detect", "运行中")
+        m._jobs["running"] = running
+        for i in range(m.MAX_FINISHED_JOBS + 20):
+            j = Job(f"j{i}", "detect", "x")
+            m._jobs[j.id] = j
+            m._finished.append(j.id)
+        m._prune_finished_locked()
+        assert "running" in m._jobs
+        assert len(m._jobs) == m.MAX_FINISHED_JOBS + 1
+
+    def test_run_registers_finished_job(self):
+        from webui.jobs import Job, JobManager
+
+        m = JobManager()
+        job = Job("j1", "detect", "x")
+        m._jobs["j1"] = job
+        m._run(job, lambda _job: {"ok": True})
+        assert job.status == "done"
+        assert list(m._finished) == ["j1"]
