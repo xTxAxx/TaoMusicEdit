@@ -70,6 +70,7 @@ class VideoInfo:
     pix_fmt: str = ""
     #: 显示旋转角度（0 / 90 / 180 / 270）；90、270 时宽高已互换
     rotation: int = 0
+    avg_fps: float = 0.0
 
 
 def _run(cmd: List[str]) -> subprocess.CompletedProcess:
@@ -219,8 +220,10 @@ def probe_video(video_path: str, ffprobe_path: str = "ffprobe") -> VideoInfo:
         if rotation in (90, 270):
             # ffmpeg 解码时自动应用旋转，输出为显示方向尺寸
             info.width, info.height = info.height, info.width
-        r_fps = _parse_fps(s.get("r_frame_rate")) or _parse_fps(s.get("avg_frame_rate")) or 0.0
+        avg_fps = _parse_fps(s.get("avg_frame_rate"))
+        r_fps = _parse_fps(s.get("r_frame_rate")) or avg_fps or 0.0
         info.fps = round(r_fps, 6)
+        info.avg_fps = avg_fps or r_fps
         try:
             info.nb_frames = int(float(s.get("nb_frames") or 0))
         except (TypeError, ValueError):

@@ -337,10 +337,7 @@ async function applyBatchResultForVideo(vpath) {
   showDetectResult(r, cached);
   if (r.detected && r.frame !== null && r.frame !== undefined) {
     const useAsStart = !document.getElementById("param-start_value").value;
-    if (useAsStart) {
-      setParam("start_mode", "frame");
-      setParam("start_value", r.frame + 1);
-    }
+    if (useAsStart) setStartFrame(state.video, r.frame + 1);
     Player.setDetected(r, vpath, useAsStart);
     setStatus("已载入检测结果，可查看或裁剪");
   } else {
@@ -722,6 +719,9 @@ async function runTrim() {
       if (data.message && data.message.indexOf("终点") !== -1) {
         const endRow = rowOf("end_value");
         if (endRow) showRowError(endRow, data.message);
+      } else if (data.message?.includes("起点偏移")) {
+        const offsetRow = rowOf("start_offset");
+        if (offsetRow) showRowError(offsetRow, data.message);
       }
       finalizeTask(task, "fail", ["启动裁剪失败：" + (data.message || "")]);
       return;
@@ -1378,7 +1378,7 @@ async function launchRetryJob(t) {
   } else {
     const params = Object.assign({}, t.payload.params);
     if (t.payload.batchItem) {
-      // 批量项重试必须复用首跑的有效参数：有检测起点则以该帧为起点、裁到片尾；
+      // 批量项重试复用首跑的检测帧和偏移、裁到片尾；
       // 无检测起点的跳过项不得回退到侧栏起点，提示先检测。
       if (t.payload.frame == null) {
         finishRetryFailure(t, "该文件无有效检测起点，请先执行检测后再重试");
@@ -1458,17 +1458,21 @@ async function runBatchTrim() {
   if (!files.length) return;
   if (state.jobs.batch || state.submitting.batch) return;
   if (!state.outputDir) return;
+  const errors = [];
+  const offset = validateStartOffset(errors);
+  if (errors.length) { showValidationError(errors); return; }
+  const params = collectParams(TRIM_PARAMS);
+  params.start_offset = offset;
+  delete params.start_mode;
+  delete params.start_value;
+  delete params.end_mode;
+  delete params.end_value;
   const outputDir = state.outputDir;
   state.submitting.batch = true;
   updateActions();
   // 裁剪前向后端确认检测结果仍对应当前文件（文件被替换的旧帧不参与裁剪）
   await validateDetectResults(files);
-  // 批量裁剪以每个文件各自的检测结果为起点、保留到片尾，
-  // 不使用侧栏的会话级起点 / 终点，因此不做相应校验
-  const params = collectParams(TRIM_PARAMS);
-  delete params.end_mode;
-  delete params.end_value;
-  // 批量裁剪始终使用批量检测的输出结果作为每个文件的裁剪起点
+  // 批量裁剪以每个文件的检测帧加上全局偏移作为起点，保留到片尾
   const items = [];
   let usable = 0;
   for (const f of files) {
@@ -1488,7 +1492,7 @@ async function runBatchTrim() {
     const r = state.batchDetectResults[f];
     const frame = (r && r.detected && r.frame !== null && r.frame !== undefined)
       ? r.frame + 1 : null;
-    // 保存首跑的有效参数供重试复用：起终点按该视频检测帧设置，且不带终点
+    // 保存该文件的原始检测帧和本次偏移，供重试复用
     const itemParams = Object.assign({}, params);
     if (frame !== null) { itemParams.start_mode = "frame"; itemParams.start_value = frame; }
     return addTask("trim", f,
@@ -1729,8 +1733,7 @@ function applyDetectSideEffects(data) {
   }
   showDetectResult(data);
   if (data && data.detected) {
-    setParam("start_mode", "frame");
-    setParam("start_value", data.frame + 1);
+    setStartFrame(state.video, data.frame + 1);
     Player.setDetected(data, state.currentVideo);
     setStatus("检测完成，已自动关联裁剪起点");
   } else {
@@ -1789,25 +1792,23 @@ function updateActions() {
   }
 }
 
-// ---------------- 终点参数联动（区间裁剪） ----------------
-// 终点方式为「无（到片尾）」时禁用终点输入框，并清除终点值与终点标记
-// （选择「无」即「清除终点」，退化为原有片头裁剪行为；不触碰起点参数）。
-function syncEndControls() {
-  const modeEl = document.getElementById("param-end_mode");
-  const valEl = document.getElementById("param-end_value");
-  if (!modeEl || !valEl) return;
-  const none = modeEl.value === "none";
-  valEl.disabled = none;
-  if (none) {
-    setParam("end_value", "");
-    Player.clearEndMark();
+// ---------------- 区间参数联动 ----------------
+function initTrimRangeControls() {
+  for (const edge of ["start", "end"]) {
+    const modeEl = document.getElementById(`param-${edge}_mode`);
+    const valueEl = document.getElementById(`param-${edge}_value`);
+    let previousMode = modeEl.value;
+    valueEl.disabled = previousMode === "none";
+    modeEl.addEventListener("change", () => {
+      const mode = modeEl.value;
+      if (mode !== previousMode) {
+        valueEl.value = convertTrimValue(state.video, previousMode, mode, valueEl.value);
+        clearRowError(valueEl.closest(".param-row"));
+        previousMode = mode;
+      }
+      valueEl.disabled = mode === "none";
+    });
   }
-}
-
-function initTrimEndControls() {
-  const modeEl = document.getElementById("param-end_mode");
-  if (modeEl) modeEl.addEventListener("change", syncEndControls);
-  syncEndControls();
 }
 
 // ---------------- 设置自动保存（配置文件持久化） ----------------
@@ -1819,11 +1820,13 @@ function scheduleSave() {
 }
 
 async function saveSettings() {
-  // 裁剪起点 / 终点（start_mode / start_value / end_mode / end_value）
-  // 因视频而异，不写入配置文件
+  // 单视频起终点不写入配置；偏移作为全局值单独校验
   const trimmer = collectParams(TRIM_PARAMS);
   delete trimmer.start_mode;
   delete trimmer.start_value;
+  const offset = readStartOffset();
+  if (Number.isSafeInteger(offset)) trimmer.start_offset = offset;
+  else delete trimmer.start_offset;
   delete trimmer.end_mode;
   delete trimmer.end_value;
   const batchWorkersEl = document.getElementById("param-batch_workers");
@@ -1856,7 +1859,7 @@ async function resetSettings() {
     if (!data.ok) return;
     const s = data.settings || {};
     renderEditorParams(s);
-    initTrimEndControls();  // 表单重建后重新绑定终点方式联动（终点默认「无」）
+    initTrimRangeControls();
     Player.clearDetected();
     showDetectResult(null);
     Player.syncRange();
@@ -1946,13 +1949,15 @@ function wireUI() {
     const el = document.getElementById(id);
     const saveParam = (event) => {
       const key = event.target.dataset.key;
-      if (key && !key.startsWith("start_") && !key.startsWith("end_")) scheduleSave();
+      if (key === "start_offset" || (key && !key.startsWith("start_") && !key.startsWith("end_"))) scheduleSave();
     };
     el.addEventListener("input", saveParam);
     el.addEventListener("change", saveParam);
   });
   for (const event of ["input", "change"]) {
-    document.getElementById("trimParams").addEventListener(event, () => {
+    document.getElementById("trimParams").addEventListener(event, (event) => {
+      const key = event.target.dataset.key;
+      if (event.type === "input" && (key === "start_mode" || key === "end_mode")) return;
       Player.syncRange();
       updateActions();
     });
@@ -1973,13 +1978,8 @@ async function initApp() {
     if (data.ok) saved = data.settings;
   } catch (e) { /* 设置读取失败不影响使用 */ }
   renderEditorParams(saved || {});
-  // 裁剪起点随视频而异，不随配置恢复：启动时一律默认留空
-  setParam("start_mode", "frame");
-  setParam("start_value", "");
-  // 终点同样因视频而异不持久化：启动时默认「无（到片尾）」= 原有行为
-  setParam("end_mode", "none");
-  setParam("end_value", "");
-  initTrimEndControls();
+  clearTrimRange();
+  initTrimRangeControls();
   // 恢复持久化检测缓存：刷新 / 重启后选视频即可自动匹配上次检测结果
   await hydrateDetectCache();
   initCacheSettingsUI(saved);

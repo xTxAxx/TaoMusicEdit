@@ -702,6 +702,7 @@ def api_probe():
     return jsonify({
         "ok": True, "path": path, "width": info.width, "height": info.height,
         "fps": info.fps, "duration": info.duration, "nb_frames": info.nb_frames,
+        "trim_fps": info.avg_fps,
         "codec": info.codec, "pix_fmt": info.pix_fmt,
     })
 
@@ -1210,6 +1211,25 @@ def _parse_start_value(params: dict) -> tuple[int | None, float | None]:
     raise ValueError("起点方式非法")
 
 
+def _parse_start_offset(params: dict) -> int:
+    raw = params.get("start_offset")
+    if raw is None or str(raw).strip() == "":
+        return 0
+    return _parse_int_text(raw, "起点偏移帧数")
+
+
+def _offset_trim_start(path: str, frame: int | None, timestamp: float | None,
+                       offset: int, media=None) -> tuple[int | None, float | None]:
+    if frame is not None:
+        return frame + offset, None
+    if offset:
+        media = media if media is not None else trimmer_probe(path)
+        if not media.fps:
+            raise ValueError("无法解析视频帧率，不能按帧偏移起点")
+        timestamp += offset / media.fps
+    return (1, None) if timestamp == 0 else (None, timestamp)
+
+
 def _parse_end_point(params: dict) -> tuple[int | None, float | None]:
     """从请求参数解析裁剪终点（可选），返回 ``(end_frame, end_timestamp)``。
 
@@ -1254,6 +1274,7 @@ def build_trimmer_config(path: str, params: dict, output_dir: str,
         timestamp = _parse_float_text(timestamp, "时间戳")
         frame = None
 
+    frame, timestamp = _offset_trim_start(path, frame, timestamp, _parse_start_offset(params))
     end_frame, end_timestamp = _parse_end_point(params)
 
     suffix = (params.get("suffix") or "_trim").strip()
@@ -1308,18 +1329,21 @@ def run_trim(job, payload: dict) -> dict:
 
 
 def _validate_trim_request(data: dict) -> str | None:
-    """同步校验 /api/trim 请求中的终点参数，返回错误消息（合法时为 None）。
+    """同步校验 /api/trim 请求中的起点偏移和终点，返回错误消息（合法时为 None）。
 
     - 终点方式与数值不匹配 / 数值非法：直接报错（400，含行内错误消息）；
     - 终点超出范围、终点 ≤ 起点：探测输入后换算比较报错（400）；
-    - 起点参数 / 路径等其他错误：维持现状，交由后台任务通过 SSE 报错。
+    - 偏移不是整数或偏移后的起点越界：直接报错（400）；
+    - 未使用偏移时的起点参数错误、路径等错误：交由后台任务通过 SSE 报错。
     """
     params = data.get("params") or {}
     try:
+        offset = _parse_start_offset(params)
         end_frame, end_timestamp = _parse_end_point(params)
     except ValueError as exc:
         return str(exc)
-    if end_frame is None and end_timestamp is None:
+    has_end = end_frame is not None or end_timestamp is not None
+    if not has_end and not offset:
         return None
     path = data.get("path") or ""
     if not path or not os.path.isfile(path):
@@ -1328,23 +1352,24 @@ def _validate_trim_request(data: dict) -> str | None:
         media = trimmer_probe(path)
     except TrimmerError:
         return None  # 探测失败交由后台任务报错（现状行为）
-    try:
-        end_time = (validate_timestamp(end_timestamp, media, label="终点时间戳")
-                    if end_timestamp is not None
-                    else validate_frame(end_frame, media, label="终点帧序号"))
-    except TrimmerError as exc:
-        return exc.message  # 终点超出视频时长 / 总帧数
+    if has_end:
+        try:
+            end_time = (validate_timestamp(end_timestamp, media, label="终点时间戳")
+                        if end_timestamp is not None
+                        else validate_frame(end_frame, media, label="终点帧序号"))
+        except TrimmerError as exc:
+            return exc.message  # 终点超出视频时长 / 总帧数
     try:
         start_frame, start_timestamp = _parse_start_value(params)
-    except ValueError:
-        return None  # 起点参数错误交由后台任务报错（现状行为）
-    try:
+        start_frame, start_timestamp = _offset_trim_start(path, start_frame, start_timestamp, offset, media)
         start_time = (validate_timestamp(start_timestamp, media)
                       if start_timestamp is not None
                       else validate_frame(start_frame, media))
-    except TrimmerError:
+    except (ValueError, TrimmerError) as exc:
+        if offset:
+            return f"起点偏移无效：{exc}"
         return None
-    if end_time <= start_time:
+    if has_end and end_time - start_time <= 1e-9:
         return f"终点必须大于起点：终点 {end_time:.6f}s ≤ 起点 {start_time:.6f}s"
     return None
 
@@ -1361,7 +1386,7 @@ def api_trim():
 
 
 def run_batch_trim(job, payload: dict) -> dict:
-    """批量执行视频裁剪：文件级并行（线程池），每个文件使用各自的起点。
+    """批量执行视频裁剪：文件级并行，各文件的起点由同一帧偏移量调整。
 
     并行度见 :func:`_parallel_workers`；结果按入参顺序返回。
     取消（cancel_event / file_cancel）置位后，工作线程在等待 ffmpeg 输出时
@@ -1369,7 +1394,7 @@ def run_batch_trim(job, payload: dict) -> dict:
     """
     items = payload.get("files") or []  # [{path, frame?|timestamp?, skip?}]
     params = dict(payload.get("params") or {})
-    # 批量 Trim 维持现状：以检测结果为起点、无终点（保留到片尾）。
+    # 批量裁剪以各自的起点加全局偏移，保留到片尾。
     # 区间终点为单视频交互式能力（逐视频人工定位），不适用于批处理，
     # 因此显式忽略可能随请求传入的终点参数。
     params.pop("end_mode", None)
@@ -1483,6 +1508,10 @@ def api_batch_trim():
     items = data.get("files") or []
     if not items:
         return jsonify({"ok": False, "message": "请至少选择一个视频文件"}), 400
+    try:
+        _parse_start_offset(data.get("params") or {})
+    except ValueError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
     jid = manager.create("batch_trim", "批量视频裁剪", lambda job: run_batch_trim(job, data))
     return jsonify({"ok": True, "job_id": jid})
 

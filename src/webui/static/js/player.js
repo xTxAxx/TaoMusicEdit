@@ -318,18 +318,15 @@ const Player = (function () {
   // 读取当前播放帧，根据「起点方式」自动填入帧序号或时间戳到裁剪参数。
   function setAsStart() {
     if (!info || !path) return;
-    const fps = info.fps || 30;
     const t = Math.max(0, currentTime);
-    const frameOneBased = Math.min(totalFrames(), Math.round(t * fps) + 1);
     const modeEl = document.getElementById("param-start_mode");
     const mode = (modeEl && modeEl.value) || "frame";
-    startMark = { time: t, frameOneBased };
     const token = ++stepToken;
     fetchFrame(t).then((img) => { if (token === stepToken) { exactImg = img; render(); } }).catch(() => {});
     if (mode === "timestamp") {
-      setParam("start_value", t.toFixed(6));
+      setParam("start_value", t);
     } else {
-      setParam("start_value", frameOneBased);
+      setParam("start_value", trimFrameAtTime(info, t));
     }
     updateStartBadge();
     updateHud();
@@ -341,9 +338,7 @@ const Player = (function () {
   // 终点方式为「无（到片尾）」时自动沿用起点方式（两者保持相互独立，可事后修改）。
   function setAsEnd() {
     if (!info || !path) return;
-    const fps = info.fps || 30;
     const t = Math.max(0, currentTime);
-    const frameOneBased = Math.min(totalFrames(), Math.round(t * fps) + 1);
     let modeEl = document.getElementById("param-end_mode");
     let mode = (modeEl && modeEl.value) || "none";
     if (mode === "none") {
@@ -351,13 +346,12 @@ const Player = (function () {
       mode = (startModeEl && startModeEl.value) || "frame";
       setParam("end_mode", mode);  // 触发 app.js 联动启用终点输入框
     }
-    endMark = { time: t, frameOneBased };
     const token = ++stepToken;
     fetchFrame(t).then((img) => { if (token === stepToken) { exactImg = img; render(); } }).catch(() => {});
     if (mode === "timestamp") {
-      setParam("end_value", t.toFixed(6));
+      setParam("end_value", t);
     } else {
-      setParam("end_value", frameOneBased);
+      setParam("end_value", trimFrameAtTime(info, t));
     }
     updateEndBadge();
     updateHud();
@@ -389,13 +383,7 @@ const Player = (function () {
     if (detectedMark) {
       // 回退到检测起点后，起点与「自动关联的检测默认」一致，不再保留自定义起点标记
       startMark = null;
-      const modeEl = document.getElementById("param-start_mode");
-      const mode = (modeEl && modeEl.value) || "frame";
-      if (mode === "timestamp") {
-        setParam("start_value", detectedMark.time.toFixed(6));
-      } else {
-        setParam("start_value", detectedMark.frameOneBased);
-      }
+      setStartFrame(info, detectedMark.frameOneBased);
     } else {
       startMark = null;
       setParam("start_mode", "frame");
@@ -441,18 +429,12 @@ const Player = (function () {
   }
 
   function syncRange() {
-    const readMark = (edge) => {
+    const readMark = (edge, offset = 0) => {
       const mode = document.getElementById("param-" + edge + "_mode")?.value;
       const raw = document.getElementById("param-" + edge + "_value")?.value;
-      if (!info || !raw || mode === "none") return null;
-      const value = Number(raw);
-      if (!Number.isFinite(value) || value < 0 || (mode === "frame" && (!Number.isInteger(value) || value < 1))) return null;
-      const fps = info.fps || 30;
-      const time = mode === "frame" ? (value - 1) / fps : value;
-      if (time > info.duration || (mode === "frame" && value > totalFrames())) return null;
-      return { time, frameOneBased: mode === "frame" ? value : Math.round(time * fps) + 1 };
+      return readTrimPoint(info, mode, raw, offset);
     };
-    startMark = readMark("start");
+    startMark = readMark("start", readStartOffset());
     endMark = readMark("end");
     updateStartBadge();
     updateEndBadge();
@@ -907,7 +889,7 @@ const Player = (function () {
     els.scrubRange.style.left = left + "%";
     els.scrubRange.style.width = Math.max(0, right - left) + "%";
     if (detectedMark && dur > 0) marks.push({ t: detectedMark.time, cls: "detected", label: "检测帧" });
-    if (startMark && dur > 0 && (!detectedMark || startMark.frameOneBased !== detectedMark.frameOneBased)) marks.push({ t: startMark.time, cls: "captured", label: "起点" });
+    if (startMark && dur > 0 && (!detectedMark || Math.abs(startMark.time - detectedMark.time) > 1e-6)) marks.push({ t: startMark.time, cls: "captured", label: "起点" });
     if (endMark && dur > 0) marks.push({ t: endMark.time, cls: "end", label: "终点" });
     marks.forEach((mk) => {
       const p = (viewDur > 0) ? ((mk.t - viewStart) / viewDur) * 100 : -1;
@@ -953,7 +935,7 @@ const Player = (function () {
         : "";
       els.startBadge.classList.toggle("on", !!startMark);
       els.startBadge.title = startMark
-        ? (detectedMark ? "点击清除起点（回退到检测起点：第 " + detectedMark.frameOneBased + " 帧 @ " + formatTime(detectedMark.time) + "）" : "点击清除起点")
+        ? (detectedMark ? "点击恢复为检测帧（第 " + detectedMark.frameOneBased + " 帧）并保留全局偏移" : "点击清除起点")
         : "";
     }
   }
@@ -1016,7 +998,6 @@ const Player = (function () {
     loadVideo,
     syncRange,
     jumpToDetected,
-    clearEndMark,
     setDetected,
     clearDetected,
     getInfo: () => info,

@@ -186,24 +186,65 @@ class TestApiTrimValidation:
         assert r.status_code == 200
 
 
-class TestBatchTrimIgnoresEnd:
-    """批量 Trim 维持现状：以检测结果为起点、无终点（§2.2 设计边界）。"""
+class TestStartOffset:
+    @pytest.mark.parametrize(("offset", "frame"), [("", 761), (0, 761), ("+10", 771), (-10, 751)])
+    def test_frame_offset(self, offset, frame):
+        config = webui_app.build_trimmer_config("x.mp4", {
+            "start_mode": "frame", "start_value": 761, "start_offset": offset,
+        }, "out")
+        assert config.frame == frame and config.timestamp is None
 
-    def test_batch_strips_end_params(self, monkeypatch, tmp_path):
-        calls = []
+    @pytest.mark.parametrize("offset", [-10, 10])
+    def test_seconds_offset_uses_media_fps(self, monkeypatch, offset):
+        fps = 30000 / 1001
+        monkeypatch.setattr(webui_app, "trimmer_probe", lambda path: _media(fps=fps))
+        config = webui_app.build_trimmer_config("x.mp4", {
+            "start_mode": "timestamp", "start_value": 760 / fps, "start_offset": offset,
+        }, "out")
+        assert config.frame is None
+        assert config.timestamp == pytest.approx((760 + offset) / fps)
+
+    @pytest.mark.parametrize(("seconds", "offset"), [(0, 0), (10 / 30, -10)])
+    def test_seconds_at_first_frame(self, client, tmp_path, seconds, offset):
+        path = _video(tmp_path)
+        params = {"start_mode": "timestamp", "start_value": seconds,
+                  "start_offset": offset, "end_mode": "frame", "end_value": 2}
+        config = webui_app.build_trimmer_config(path, params, "out")
+        assert config.frame == 1 and config.timestamp is None
+        assert client.post("/api/trim", json={"path": path, "params": params}).status_code == 200
+
+    @pytest.mark.parametrize("offset", ["1.5", "NaN", -761, 2240])
+    def test_invalid_offset_without_end(self, client, tmp_path, offset):
+        response = client.post("/api/trim", json={"path": _video(tmp_path), "params": {
+            "start_mode": "frame", "start_value": 761, "start_offset": offset,
+        }})
+        assert response.status_code == 400
+        assert "起点偏移" in response.json["message"]
+
+    def test_compares_end_to_offset_start_across_modes(self, client, tmp_path):
+        response = client.post("/api/trim", json={"path": _video(tmp_path), "params": {
+            "start_mode": "timestamp", "start_value": 760 / 30, "start_offset": 10,
+            "end_mode": "frame", "end_value": 771,
+        }})
+        assert response.status_code == 400
+        assert "终点必须大于起点" in response.json["message"]
+
+
+class TestBatchTrimOffset:
+    @pytest.mark.parametrize("offset", [0, 10, -10])
+    def test_each_video_uses_own_detection_with_shared_offset(self, monkeypatch, tmp_path, offset):
+        calls = {}
 
         class _Result:
             output_files = [str(tmp_path / "o.mp4")]
             message = "流复制（未重编码）"
 
-        def fake_build(path, params, output_dir, start_override=None):
-            calls.append(params)
-            return object()
-
         def fake_run(self, progress_cb=None, confirm_cb=None, cancel_event=None):
+            config = self.config
+            calls[config.input_path] = (config.frame, config.end_timestamp, config.end_frame)
+            webui_app.validate_frame(config.frame, _media())
             return _Result()
 
-        monkeypatch.setattr(webui_app, "build_trimmer_config", fake_build)
         monkeypatch.setattr(webui_app.Trimmer, "run", fake_run)
 
         class _Event:
@@ -214,16 +255,28 @@ class TestBatchTrimIgnoresEnd:
         job = type("Job", (), {"publish": lambda self, *a, **k: None,
                                "cancel_event": _Event(),
                                "file_cancel": set()})()
+        items = []
+        for frame in (761, 901, 5):
+            path = tmp_path / f"{frame}.mp4"
+            path.write_bytes(b"x")
+            items.append({"path": str(path), "frame": frame})
         result = webui_app.run_batch_trim(job, {
-            "files": [{"path": _video(tmp_path), "frame": 100}],
-            "params": {"start_mode": "frame", "start_value": "50",
+            "files": items,
+            "params": {"start_mode": "frame", "start_value": "50", "start_offset": offset,
                        "end_mode": "timestamp", "end_value": "60",
                        "suffix": "_trim"},
             "output_dir": str(tmp_path),
         })
-        assert calls, "build_trimmer_config 应被调用"
-        assert "end_mode" not in calls[0] and "end_value" not in calls[0]
-        assert result["summary"]["ok"] == 1
+        assert calls == {item["path"]: (item["frame"] + offset, None, None) for item in items}
+        assert [entry["ok"] for entry in result["results"]] == [True, True, 5 + offset >= 1]
+
+    def test_batch_api_rejects_fractional_offset(self, client, tmp_path):
+        response = client.post("/api/batch/trim", json={
+            "files": [{"path": _video(tmp_path), "frame": 761}],
+            "params": {"start_offset": "1.5"},
+        })
+        assert response.status_code == 400
+        assert "起点偏移" in response.json["message"]
 
 
 class TestDetectCacheParams:
@@ -376,6 +429,23 @@ class TestSettingsPersistence:
         assert saved["detect_cache"]["limit"] == 5
         assert saved["detector"]["target_color"] == "#112233"
         assert saved["batch"]["workers"] == 3
+
+    @pytest.mark.parametrize("offset", [10, -10])
+    def test_prime_start_offset_is_saved_globally(self, client, settings_path, offset):
+        from webui import settings as settings_mod
+
+        assert client.get("/api/settings").json["settings"]["trimmer"]["start_offset"] == 0
+        response = client.post("/api/settings", json={"trimmer": {
+            "start_offset": offset, "start_mode": "frame", "start_value": 761,
+        }})
+        assert response.status_code == 200
+        settings_mod.update({"trimmer": {"start_offset": "1.5", "suffix": "_out"}})
+
+        saved = client.get("/api/settings").json["settings"]["trimmer"]
+        assert saved["start_offset"] == offset
+        assert saved["suffix"] == "_out"
+        assert "start_mode" not in saved and "start_value" not in saved
+        assert settings_mod.reset()["trimmer"]["start_offset"] == 0
 
     def test_concurrent_updates_do_not_lose_groups(self, settings_path):
         import threading
