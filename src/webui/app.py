@@ -44,6 +44,7 @@ from flask import (  # noqa: E402
     make_response,
     render_template,
     request,
+    send_file,
 )
 
 from detector import VideoColorDetector, hex_to_rgb  # noqa: E402
@@ -692,48 +693,21 @@ def api_probe():
 
 @app.route("/media")
 def media():
-    """以 HTTP Range 流式返回视频文件，供 HTML5 播放器平滑播放。"""
+    """以 HTTP Range 流式返回视频文件，供 HTML5 播放器平滑播放。
+
+    交给 Werkzeug 的条件文件响应处理 Range / HEAD / 416 / suffix 等语义，
+    避免自写正则的边界错误。
+    """
     path = request.args.get("path", "")
     if not path or not os.path.isfile(path):
         return Response("Not Found", status=404)
-    size = os.path.getsize(path)
-    if size <= 0:
-        return Response("Empty", status=404)
+    try:
+        if os.path.getsize(path) <= 0:
+            return Response("Empty", status=404)
+    except OSError:
+        return Response("Not Found", status=404)
     mime = MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
-
-    start, end = 0, size - 1
-    status = 200
-    rng = request.headers.get("Range")
-    if rng:
-        m = re.match(r"bytes=(\d*)-(\d*)", rng)
-        if m:
-            start = int(m.group(1)) if m.group(1) else 0
-            end = int(m.group(2)) if m.group(2) else size - 1
-            end = min(end, size - 1)
-            if start > end or start >= size:
-                resp = Response("", status=416)
-                resp.headers["Content-Range"] = f"bytes */{size}"
-                return resp
-            status = 206
-
-    def gen():
-        chunk = 1024 * 1024
-        remaining = end - start + 1
-        with open(path, "rb") as f:
-            f.seek(start)
-            while remaining > 0:
-                data = f.read(min(chunk, remaining))
-                if not data:
-                    break
-                remaining -= len(data)
-                yield data
-
-    resp = Response(gen(), status=status, mimetype=mime)
-    resp.headers["Accept-Ranges"] = "bytes"
-    if status == 206:
-        resp.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    resp.headers["Content-Length"] = str(end - start + 1)
-    return resp
+    return send_file(path, mimetype=mime, conditional=True)
 
 
 @app.route("/api/frame")

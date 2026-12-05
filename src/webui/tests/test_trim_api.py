@@ -9,6 +9,7 @@
 
 import os
 import sys
+from urllib.parse import quote
 
 import pytest
 
@@ -366,6 +367,56 @@ class TestSettingsPersistence:
         settings_mod.update({"batch": {"workers": 2}})
         leftovers = [p.name for p in settings_path.parent.glob(".settings_*.tmp")]
         assert leftovers == []
+
+
+class TestMediaRange:
+    """/media 的 Range 语义（TM-12）。"""
+
+    def _file(self, tmp_path, data=b"0123456789"):
+        p = tmp_path / "m.mp4"
+        p.write_bytes(data)
+        return str(p)
+
+    def _get(self, client, path, range_header=None, method="GET"):
+        headers = {"Range": range_header} if range_header else {}
+        return client.open("/media?path=" + quote(path), method=method, headers=headers)
+
+    def test_full_content(self, client, tmp_path):
+        r = self._get(client, self._file(tmp_path))
+        assert r.status_code == 200
+        assert r.data == b"0123456789"
+        assert r.headers["Accept-Ranges"].lower() == "bytes"
+
+    def test_closed_range(self, client, tmp_path):
+        r = self._get(client, self._file(tmp_path), "bytes=0-3")
+        assert r.status_code == 206
+        assert r.data == b"0123"
+        assert r.headers["Content-Range"] == "bytes 0-3/10"
+
+    def test_open_ended_range(self, client, tmp_path):
+        r = self._get(client, self._file(tmp_path), "bytes=7-")
+        assert r.status_code == 206
+        assert r.data == b"789"
+        assert r.headers["Content-Range"] == "bytes 7-9/10"
+
+    def test_suffix_range(self, client, tmp_path):
+        # bytes=-3 表示最后 3 字节，而非前 4 字节
+        r = self._get(client, self._file(tmp_path), "bytes=-3")
+        assert r.status_code == 206
+        assert r.data == b"789"
+        assert r.headers["Content-Range"] == "bytes 7-9/10"
+
+    def test_out_of_range(self, client, tmp_path):
+        r = self._get(client, self._file(tmp_path), "bytes=100-")
+        assert r.status_code == 416
+        assert r.headers["Content-Range"] == "bytes */10"
+
+    def test_head(self, client, tmp_path):
+        r = self._get(client, self._file(tmp_path), method="HEAD")
+        assert r.status_code == 200
+        assert r.headers["Content-Length"] == "10"
+        assert r.headers["Accept-Ranges"].lower() == "bytes"
+        assert r.data == b""
 
 
 class TestJobEventReplay:
