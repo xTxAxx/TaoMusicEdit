@@ -60,23 +60,23 @@ const DETECTOR_PARAMS = [
 const TRIM_PARAMS = [
   { key: "start_mode", label: "起点方式", type: "select", default: "frame",
     group: "range",
-    options: [{ v: "frame", l: "帧序号 (-f)" }, { v: "timestamp", l: "时间戳 (-t)" }],
+    options: [{ v: "frame", l: "帧序号" }, { v: "timestamp", l: "秒" }],
     desc: "裁剪起点的表示方式",
     tip: "帧序号（-f）或时间戳（-t）二选一；随视频变化，不随配置保存" },
   { key: "start_value", label: "裁剪起点", type: "number", default: "",
     group: "range",
-    required: true, step: 0.001, placeholder: "输入帧序号或时间戳…",
+    required: true, step: "any", placeholder: "未设置",
     desc: "保留片段的起点",
     tip: "随视频变化，不随配置保存。提示：先执行「检测」或点播放器「设为起点」可自动填入" },
   { key: "end_mode", label: "终点方式", type: "select", default: "none",
     group: "range",
-    options: [{ v: "none", l: "无（到片尾）" }, { v: "frame", l: "帧序号 (-F)" },
-              { v: "timestamp", l: "时间戳 (-T)" }],
+    options: [{ v: "none", l: "到片尾" }, { v: "frame", l: "帧序号" },
+              { v: "timestamp", l: "秒" }],
     desc: "裁剪终点的表示方式",
     tip: "「无」表示保留到片尾；切换为「无」会同时清除已填写的终点值" },
   { key: "end_value", label: "裁剪终点", type: "number", default: "",
     group: "range",
-    step: 0.001, placeholder: "输入帧序号或时间戳…",
+    step: "any", placeholder: "未设置",
     desc: "保留片段的终点",
     tip: "须大于起点，留空表示裁剪到片尾。提示：点播放器「设为终点」可自动填入当前帧" },
   { key: "suffix", label: "输出文件名后缀", type: "text", default: "_trim",
@@ -119,16 +119,6 @@ const DETECTOR_GROUPS = [
   { id: "algo",    title: "搜索算法",   folded: true },
   { id: "backend", title: "性能与后端", folded: true },
 ];
-const TRIM_GROUPS = [
-  { id: "range",  title: "裁剪区间", folded: false,
-    tag: "随视频 · 不保存", tagTip: "该组参数随视频变化，不随配置保存；重启后起点默认留空" },
-  { id: "output", title: "输出选项", folded: false },
-  { id: "codec",  title: "编码与加速", folded: true },
-];
-// 挂载到参数数组：buildParamsForm(spec) 按 spec.groups 分桶渲染；
-// 未定义 groups 的参数数组退化为整块平铺（向后兼容）
-DETECTOR_PARAMS.groups = DETECTOR_GROUPS;
-TRIM_PARAMS.groups = TRIM_GROUPS;
 
 // 构建单个参数行（label / 控件 / 短说明）；id 与 data-key 契约见 README「配置持久化」
 function buildParamRow(p, values) {
@@ -176,6 +166,27 @@ function buildParamRow(p, values) {
   }
   // 即时校验提示
   input.addEventListener("input", () => clearRowError(row));
+  if (p.key === "target_color") {
+    const picker = document.createElement("input");
+    picker.type = "color";
+    picker.setAttribute("aria-label", "选择目标颜色");
+    const syncPicker = () => {
+      const value = input.value.trim();
+      if (/^#[\da-f]{6}$/i.test(value)) {
+        picker.value = value;
+      } else if (/^\d+\s*,\s*\d+\s*,\s*\d+$/.test(value)) {
+        const channels = value.split(",").map(Number);
+        if (channels.every((channel) => channel <= 255)) {
+          picker.value = "#" + channels.map((channel) => channel.toString(16).padStart(2, "0")).join("");
+        }
+      }
+    };
+    picker.addEventListener("input", () => setParam("target_color", picker.value.toUpperCase()));
+    input.addEventListener("input", syncPicker);
+    input.addEventListener("change", syncPicker);
+    syncPicker();
+    ctl.appendChild(picker);
+  }
   ctl.appendChild(input);
   row.appendChild(label);
   row.appendChild(ctl);
@@ -233,21 +244,10 @@ function buildParamsForm(container, spec, values) {
     const title = document.createElement("span");
     title.className = "param-group-title";
     title.textContent = g.title;
-    const count = document.createElement("span");
-    count.className = "param-group-count";
-    count.textContent = String(rows.length);
     const caret = document.createElement("span");
     caret.className = "param-group-caret";
     caret.textContent = "▸";
     head.appendChild(title);
-    if (g.tag) {
-      const tag = document.createElement("span");
-      tag.className = "param-group-tag";
-      tag.textContent = g.tag;
-      if (g.tagTip) tag.title = g.tagTip;
-      head.appendChild(tag);
-    }
-    head.appendChild(count);
     head.appendChild(caret);
     head.addEventListener("click", () => {
       const nowFolded = wrap.classList.toggle("folded");
@@ -263,6 +263,41 @@ function buildParamsForm(container, spec, values) {
     wrap.appendChild(body);
     container.appendChild(wrap);
   });
+}
+
+function renderEditorParams(settings) {
+  const basicKeys = new Set(["target_color", "search_window"]);
+  const basic = DETECTOR_PARAMS.filter((param) => basicKeys.has(param.key));
+  const advanced = DETECTOR_PARAMS.filter((param) => !basicKeys.has(param.key));
+  advanced.groups = DETECTOR_GROUPS;
+  buildParamsForm(document.getElementById("detectParams"), basic, settings.detector);
+  buildParamsForm(document.getElementById("detectAdvanced"), advanced, settings.detector);
+
+  const trim = document.getElementById("trimParams");
+  const range = document.createElement("section");
+  range.className = "inspector-section";
+  range.innerHTML = '<h3 class="section-head">保留区间</h3><div class="range-fields"></div>';
+  for (const edge of ["start", "end"]) {
+    const field = document.createElement("div");
+    field.className = "range-field";
+    const mode = TRIM_PARAMS.find((param) => param.key === edge + "_mode");
+    const value = TRIM_PARAMS.find((param) => param.key === edge + "_value");
+    field.append(buildParamRow({ ...mode, label: edge === "start" ? "起点" : "终点" }), buildParamRow(value));
+    range.lastElementChild.appendChild(field);
+  }
+
+  const output = document.createElement("section");
+  output.className = "inspector-section export-options";
+  output.innerHTML = '<h3 class="section-head">导出选项</h3>';
+  const visible = new Set(["output_mode", "reencode"]);
+  const details = document.createElement("details");
+  details.innerHTML = '<summary>文件命名与编码</summary><div class="param-group-body"></div>';
+  for (const param of TRIM_PARAMS.filter((param) => param.group !== "range")) {
+    const row = buildParamRow(param, settings.trimmer);
+    (visible.has(param.key) ? output : details.lastElementChild).appendChild(row);
+  }
+  output.appendChild(details);
+  trim.replaceChildren(range, output);
 }
 
 // 收集表单当前值
@@ -401,16 +436,6 @@ function validateTrim(state) {
     }
   }
 
-  if (state.video && Number(p.reencode)) {
-    // 流复制模式下起终点受关键帧吸附影响，仅在重编码时提示精确性
-    const row = rowOf("start_value");
-    if (row && !row.classList.contains("error")) {
-      const tip = document.createElement("div");
-      tip.className = "param-tip";
-      tip.textContent = "流复制模式下起点与终点会吸附到关键帧；勾选「重编码」可精确到帧。";
-      if (!row.querySelector(".param-tip")) row.appendChild(tip);
-    }
-  }
   return { params: p, errors };
 }
 

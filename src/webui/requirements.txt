@@ -1,9 +1,8 @@
 # TaoMusicEdit Web UI 依赖
-# Flask 已本地化安装到 src/webui/_vendor（pip install flask --target src/webui/_vendor），
-# 如需重新安装：py -m pip install -r src/webui/requirements.txt
+# 安装：python -m pip install -r src/webui/requirements.txt
 flask>=3.0
 
-# detector 模块依赖（系统已安装）
+# detector 模块依赖
 opencv-python>=4.8
 numpy>=1.24
 

@@ -3,261 +3,200 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TaoMusicEdit · 视频检测与裁剪工作台</title>
-<link rel="stylesheet" href="/static/css/style.css?v=33">
+<title>TaoMusicEdit · 视频工作台</title>
+<script src="/static/js/theme.js?v=2"></script>
+<link rel="stylesheet" href="/static/css/style.css?v=momoi-3">
 </head>
 <body>
-
 <header class="topbar">
   <div class="brand">
-    <span class="logo">Tao</span>
-    <div class="brand-text">
-      <h1>TaoMusicEdit</h1>
-      <p>视频检测与裁剪工作台 · detector + trimmer</p>
-    </div>
+    <span class="brand-mark" aria-hidden="true"><i class="icon icon-trim"></i></span>
+    <h1>TaoMusicEdit</h1><span class="brand-context">视频工作台</span>
   </div>
-  <div class="topbar-right">
-    <span class="top-status" id="topStatus">就绪</span>
+  <div class="topbar-actions">
+    <button class="btn theme-toggle" id="themeToggle" type="button" aria-label="夜间模式" aria-pressed="false"><span class="theme-symbol" id="themeSymbol" aria-hidden="true">☀</span><span id="themeLabel">日间</span></button>
+    <button class="btn quiet" id="settingsOpen" aria-haspopup="dialog"><span class="settings-icon" aria-hidden="true">⚙</span>设置</button>
   </div>
 </header>
 
-<div class="layout">
-
-  <!-- ============ 左侧边栏 ============ -->
-  <aside class="sidebar" id="sidebar">
-
-    <section class="card">
-      <div class="card-head"><h2>路径与输出</h2></div>
-      <div class="path-label">工作目录</div>
-      <div class="path-row">
-        <input type="text" id="workspacePath" placeholder="输入工作目录路径" autocomplete="off" spellcheck="false">
-        <button class="btn" id="workspaceBrowse" title="打开目录浏览弹窗">浏览</button>
-        <button class="btn primary" id="workspaceLoad">载入</button>
-      </div>
-      <div class="info-line" id="workspaceInfo"></div>
-      <div class="path-label">输出目录</div>
-      <div class="path-row">
-        <input type="text" id="outputPath" placeholder="输出目录" autocomplete="off" spellcheck="false">
-        <button class="btn" id="outputBrowse" title="打开目录浏览弹窗">浏览</button>
-      </div>
-      <div class="info-line" id="outputInfo"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><h2>颜色检测</h2></div>
-      <div class="params" id="detectParams"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><h2>视频裁剪</h2></div>
-      <div class="params" id="trimParams"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><h2>批处理与缓存</h2></div>
-
-      <section class="param-group">
-        <div class="param-group-head static">
-          <span class="param-group-title">批处理</span>
-          <span class="param-group-count">2</span>
-        </div>
-        <div class="param-group-body">
-          <div class="param-row" data-key="batch_workers" title="0 表示自动（按 CPU 核数，封顶 16）；过高会占用大量磁盘与 CPU">
-            <label class="param-label" for="param-batch_workers">并发数</label>
-            <div class="param-ctl">
-              <input type="number" id="param-batch_workers" min="0" max="16" step="1" placeholder="0">
-            </div>
-            <div class="param-desc">批量任务同时执行的个数</div>
-          </div>
-          <label class="chk skip-cached-row" title="批量检测时自动跳过缓存库中已有有效结果的视频">
-            <input type="checkbox" id="skipCached"> 跳过已缓存项
-          </label>
-        </div>
-      </section>
-
-      <section class="param-group">
-        <div class="param-group-head static">
-          <span class="param-group-title">检测结果缓存</span>
-          <span class="param-group-count">2</span>
-        </div>
-        <div class="param-group-body">
-          <div class="param-row" data-key="cache_enabled" title="开启后刷新页面 / 重启服务仍会自动匹配上次检测结果，无需重新检测。默认开启">
-            <label class="param-label" for="param-cache_enabled">缓存开关</label>
-            <div class="param-ctl">
-              <input type="checkbox" id="param-cache_enabled" class="bool-input">
-            </div>
-            <div class="param-desc">检测结果的持久化保存</div>
-          </div>
-          <div class="param-row" data-key="cache_limit" title="超出上限自动淘汰最旧的条目；0 表示不限">
-            <label class="param-label" for="param-cache_limit">条目上限</label>
-            <div class="param-ctl">
-              <input type="number" id="param-cache_limit" min="0" step="10" placeholder="0">
-            </div>
-            <div class="param-desc">缓存保留的条数上限</div>
-          </div>
-          <div class="cache-stats muted-text" id="cacheStats"></div>
-          <div class="cache-actions">
-            <button class="btn small" id="btnRefreshCacheStats"
-                    title="重新读取缓存条目数量">刷新统计</button>
-            <button class="btn small" id="btnPruneCache"
-                    title="删除源文件已丢失、已修改或结果损坏的缓存条目">清理失效条目</button>
-            <button class="btn small danger" id="btnClearCache"
-                    title="删除全部检测结果缓存条目">清空缓存</button>
-          </div>
-        </div>
-      </section>
-    </section>
-
-    <div class="sidebar-foot">
-      <button class="btn subtle" id="resetSettings"
-              title="删除配置文件，将工作区、输出目录及全部参数恢复为默认值">↺ 恢复默认设置</button>
+<div class="workspace">
+  <aside class="pane library" aria-labelledby="libraryTitle">
+    <div class="pane-head"><h2 id="libraryTitle"><i class="icon icon-folder" aria-hidden="true"></i>素材</h2><span class="count" id="mediaCount" aria-label="视频数量">0</span></div>
+    <div class="library-tools">
+      <button class="btn directory-btn" id="workspaceOpen" aria-haspopup="dialog"><i class="icon icon-folder" aria-hidden="true"></i><span id="workspaceName">打开工作目录</span><i class="icon icon-chevron" aria-hidden="true"></i></button>
+      <button class="btn icon-only" id="workspaceRefresh" aria-label="刷新素材" title="刷新素材" disabled><span aria-hidden="true">↻</span></button>
+      <label class="search-field"><i class="icon icon-search" aria-hidden="true"></i><input id="fileSearch" type="search" aria-label="搜索视频或子目录" placeholder="搜索视频或子目录" autocomplete="off" disabled></label>
     </div>
-
+    <div class="file-tree" id="fileTree" aria-label="工作区视频"><div class="placeholder">正在读取素材…</div></div>
+    <div class="batch-tools">
+      <div class="selection-tools"><span id="selCount" aria-live="polite">已选 0 个</span><button class="btn quiet small" id="btnSelectAll" title="选择所有匹配搜索的视频" disabled>全选</button><button class="btn quiet small" id="btnClearSel" disabled>清空</button></div>
+      <div class="batch-toolbar"><button class="btn" id="btnBatchDetect" disabled>批量检测</button><button class="btn" id="btnBatchTrim" disabled>批量裁剪</button></div>
+      <p class="panel-note">批量裁剪从各视频的检测点保留到片尾。</p>
+    </div>
   </aside>
 
-  <!-- ============ 主内容 ============ -->
-  <main class="main">
-
-    <section class="card player-card">
-      <div class="player-stage" id="playerStage">
-        <video id="video" preload="metadata" playsinline></video>
-        <canvas id="overlay"></canvas>
-        <div class="player-hud" id="playerHud"></div>
-        <div class="loading-mask" id="playerLoading" hidden>正在加载视频…</div>
+  <main class="editor" aria-label="预览与时间轴">
+    <section class="pane preview" aria-labelledby="previewTitle">
+      <div class="pane-head preview-head">
+        <div class="preview-heading"><h2 id="previewTitle"><i class="icon icon-monitor" aria-hidden="true"></i>预览</h2><span id="videoName" hidden></span></div>
+        <label class="chk"><input type="checkbox" id="markerToggle" checked>检测标记</label>
       </div>
-
-      <div class="player-controls">
-        <div class="timeline">
-          <div class="scrubber" id="scrubber" title="拖动跳转进度；按住 Ctrl 滚动滚轮缩放时间轴；双击恢复全览">
-            <canvas class="scrub-wave" id="scrubWave"></canvas>
-            <div class="scrub-fill" id="scrubFill"></div>
-            <div class="scrub-marks" id="scrubMarks"></div>
-            <div class="scrub-thumb" id="scrubThumb"></div>
+      <div class="stage-surround">
+        <div class="player-stage" id="playerStage" data-state="empty">
+          <video id="video" preload="metadata" playsinline></video><canvas id="overlay" aria-hidden="true"></canvas>
+          <div class="preview-empty" id="playerEmpty">
+            <div class="viewfinder" aria-hidden="true"><i class="icon icon-film"></i></div>
+            <h3 id="previewMessage">选择视频开始编辑</h3>
+            <p id="previewHint">点击素材名称预览，勾选复选框加入批处理。</p>
           </div>
-          <div class="zoom-scroll" id="zoomScroll" title="拖动或点击以平移时间轴可见范围">
-            <div class="zoom-view" id="zoomView"></div>
-          </div>
+          <div class="player-hud" id="playerHud" role="status"></div>
+          <div class="loading-mask" id="playerLoading" role="status" hidden>正在读取视频…</div>
         </div>
-        <div class="transport">
-          <button class="ctl" id="btnPrev" title="上一帧（←）">上一帧</button>
-          <button class="ctl play" id="btnPlay" title="播放/暂停（空格）">播放</button>
-          <button class="ctl" id="btnNext" title="下一帧（→）">下一帧</button>
-          <button class="ctl" id="btnDetect" title="执行颜色检测">检测</button>
-          <button class="ctl" id="btnTrim" title="按裁剪起点执行裁剪">裁剪</button>
-          <button class="ctl" id="btnSetAsStart" title="将当前播放帧设为裁剪起点（按起点方式自动取帧序号或时间戳）">设为起点</button>
-          <button class="ctl" id="btnSetAsEnd" title="将当前播放帧设为裁剪终点（按终点方式自动取帧序号或时间戳；终点方式为「无」时沿用起点方式）">设为终点</button>
-          <label class="chk"><input type="checkbox" id="markerToggle" checked> 显示检测标记</label>
-          <span class="spacer"></span>
-          <span id="frameInfo" class="muted-text">帧 - / -</span>
+      </div>
+      <div class="transport" aria-label="播放控制">
+        <div class="transport-clock"><span id="timecode">00:00:00.000 / 00:00:00.000</span><span id="frameInfo">帧 — / —</span></div>
+        <div class="playback-buttons">
+          <button class="btn icon-only" id="btnPrev" title="上一帧（←）" aria-label="上一帧" disabled><i class="icon icon-step prev" aria-hidden="true"></i></button>
+          <button class="btn play icon-only" id="btnPlay" title="播放（空格）" aria-label="播放" aria-keyshortcuts="Space" disabled><i class="icon icon-play" aria-hidden="true"></i></button>
+          <button class="btn icon-only" id="btnNext" title="下一帧（→）" aria-label="下一帧" disabled><i class="icon icon-step" aria-hidden="true"></i></button>
         </div>
-        <div class="meta-line">
-          <span id="videoMeta" class="muted-text"></span>
-          <span id="timecode">00:00:00.000 / 00:00:00.000</span>
-        </div>
-        <div class="meta-line">
-          <span id="startBadge" class="start-badge"></span>
-          <span id="endBadge" class="end-badge"></span>
-        </div>
+        <span id="videoMeta" class="transport-meta" title="视频规格"></span>
       </div>
     </section>
 
-    <!-- ============ 任务中心 ============ -->
-    <div class="task-panels">
-      <section class="card task-panel" id="panelTaskDetect">
-        <div class="card-head">
-          <h2>颜色检测</h2>
-          <div class="task-tools" data-col="detect">
-            <div class="task-chips">
-              <button type="button" class="chip active" data-filter="all">全部</button>
-              <button type="button" class="chip" data-filter="running">运行中</button>
-              <button type="button" class="chip" data-filter="done">成功</button>
-              <button type="button" class="chip" data-filter="fail">失败</button>
-            </div>
+    <section class="pane timeline" aria-labelledby="timelineTitle">
+      <div class="pane-head timeline-head">
+        <h2 id="timelineTitle"><i class="icon icon-timeline" aria-hidden="true"></i>时间轴</h2>
+        <div class="timeline-tools">
+          <button class="btn small mark-start" id="btnSetAsStart" title="将播放头设为起点（I）" aria-keyshortcuts="I" disabled>标记起点 <kbd>I</kbd></button>
+          <button class="btn small mark-end" id="btnSetAsEnd" title="将播放头设为终点（O）" aria-keyshortcuts="O" disabled>标记终点 <kbd>O</kbd></button>
+          <div class="zoom-tools" aria-label="时间轴缩放">
+            <button class="btn small icon-only" id="zoomOut" title="缩小时间轴" aria-label="缩小时间轴" disabled>−</button>
+            <button class="btn small" id="zoomReset" title="显示完整时间轴" disabled>全览</button>
+            <button class="btn small icon-only" id="zoomIn" title="放大时间轴" aria-label="放大时间轴" disabled>+</button>
           </div>
         </div>
-        <div class="task-total">
-          <div class="task-total-bar"><div class="progress-fill" id="detectTotalFill"></div></div>
-          <span class="task-total-label" id="detectTotalLabel"></span>
-          <button type="button" class="btn small" data-interrupt-all
-                  title="中断本列当前运行中的全部任务" disabled>全部中断</button>
-          <button type="button" class="btn small" data-clear
-                  title="清空已成功与失败的任务">清空</button>
-        </div>
-        <div class="task-list" id="detectTaskList">
-          <div class="task-empty" id="detectTaskEmpty">暂无任务：选择视频后点击「检测」或「批量检测」</div>
-        </div>
-      </section>
-
-      <section class="card task-panel" id="panelTaskTrim">
-        <div class="card-head">
-          <h2>视频裁剪</h2>
-          <div class="task-tools" data-col="trim">
-            <div class="task-chips">
-              <button type="button" class="chip active" data-filter="all">全部</button>
-              <button type="button" class="chip" data-filter="running">运行中</button>
-              <button type="button" class="chip" data-filter="done">成功</button>
-              <button type="button" class="chip" data-filter="fail">失败</button>
-            </div>
+      </div>
+      <div class="timeline-track">
+        <span class="track-label" aria-label="音频波形"><i class="icon icon-wave" aria-hidden="true"></i><span>音频</span></span>
+        <div class="timeline-view">
+          <div class="scrubber" id="scrubber" role="slider" tabindex="-1" aria-label="播放位置" aria-disabled="true" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" title="拖动定位 · Ctrl + 滚轮缩放 · 双击全览">
+            <canvas class="scrub-wave" id="scrubWave" aria-hidden="true"></canvas>
+            <div class="scrub-fill" id="scrubFill"></div><div class="scrub-range" id="scrubRange" hidden></div>
+            <div class="scrub-marks" id="scrubMarks" aria-hidden="true"></div><div class="scrub-thumb" id="scrubThumb"></div>
           </div>
+          <div class="zoom-scroll" id="zoomScroll" title="拖动以平移时间轴"><div class="zoom-view" id="zoomView"></div></div>
         </div>
-        <div class="task-total">
-          <div class="task-total-bar"><div class="progress-fill" id="trimTotalFill"></div></div>
-          <span class="task-total-label" id="trimTotalLabel"></span>
-          <button type="button" class="btn small" data-interrupt-all
-                  title="中断本列当前运行中的全部任务" disabled>全部中断</button>
-          <button type="button" class="btn small" data-clear
-                  title="清空已成功与失败的任务">清空</button>
-        </div>
-        <div class="task-list" id="trimTaskList">
-          <div class="task-empty" id="trimTaskEmpty">暂无任务：选择视频后点击「裁剪」或「批量裁剪」</div>
-        </div>
-      </section>
-    </div>
-
+      </div>
+      <div class="timeline-foot">
+        <span class="legend detect-color">检测帧</span><span class="legend start-color">起点</span><span class="legend end-color">终点</span>
+        <button class="start-badge" id="startBadge" type="button"></button><button class="end-badge" id="endBadge" type="button"></button>
+      </div>
+    </section>
   </main>
 
-  <!-- ============ 右侧边栏：文件选择 ============ -->
-  <aside class="wsbar" id="wsbar">
-
-    <section class="card ws-card">
-      <div class="card-head"><h2>文件选择</h2></div>
-      <div class="sel-toolbar">
-        <button class="btn small" id="btnSelectAll" title="全选当前工作区的视频文件">全选</button>
-        <button class="btn small" id="btnClearSel" title="清空选择">清空</button>
-        <span class="sel-count" id="selCount">已选 0</span>
+  <aside class="pane inspector" aria-labelledby="inspectorTitle">
+    <div class="pane-head"><h2 id="inspectorTitle"><i class="icon icon-sliders" aria-hidden="true"></i>编辑与输出</h2></div>
+    <div class="inspector-scroll">
+      <section class="inspector-section" aria-labelledby="detectTitle">
+        <div class="section-head"><h3 id="detectTitle">颜色检测</h3><button class="btn quiet small" id="detectSettingsOpen" aria-haspopup="dialog">检测参数</button></div>
+        <div class="params compact-params" id="detectParams"></div>
+        <button class="btn detect-btn" id="btnDetect" disabled><i class="icon icon-scan" aria-hidden="true"></i>检测当前视频</button>
+        <div class="detect-result" id="detectResult" hidden><span id="detectResultText" role="status"></span><button class="btn quiet small" id="jumpDetected" hidden>定位 ↗</button></div>
+      </section>
+      <div class="params" id="trimParams"></div>
+    </div>
+    <div class="export-footer">
+      <div class="export-path">
+        <div class="export-path-head"><label for="outputPath">输出目录</label><div class="info-line" id="outputInfo" role="status"></div></div>
+        <div class="path-row">
+          <input type="text" id="outputPath" placeholder="输入输出目录" autocomplete="off" spellcheck="false">
+          <button class="btn icon-only" id="outputBrowse" title="浏览输出目录" aria-label="浏览输出目录" aria-haspopup="dialog"><i class="icon icon-folder" aria-hidden="true"></i></button>
+        </div>
       </div>
-      <div class="batch-toolbar">
-        <button class="btn small primary" id="btnBatchDetect" title="对选中的视频批量执行颜色检测">批量检测</button>
-        <button class="btn small primary" id="btnBatchTrim" title="按批量检测结果对选中的视频批量裁剪">批量裁剪</button>
-      </div>
-      <div class="file-tree" id="fileTree">
-        <div class="placeholder">尚未加载工作区</div>
-      </div>
-    </section>
-
+      <div class="export-action"><p id="trimHint" class="panel-note">选择视频并设置起点后即可裁剪。</p><button class="btn primary" id="btnTrim" aria-describedby="trimHint" disabled><i class="icon icon-trim" aria-hidden="true"></i>裁剪并导出</button></div>
+    </div>
   </aside>
 </div>
 
-<!-- ============ 目录浏览弹窗 ============ -->
-<div class="modal-mask" id="dirModal" hidden>
-  <div class="modal">
-    <div class="modal-head">
-      <h3 id="dirModalTitle">选择目录</h3>
-      <button class="icon-btn" data-close title="关闭">✕</button>
-    </div>
-    <div class="modal-body">
-      <div class="dir-current" id="dirCurrent"></div>
-      <div class="dir-list" id="dirList"></div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn" data-close>取消</button>
-      <button class="btn primary" id="dirChoose">选择当前目录</button>
-    </div>
-  </div>
-</div>
+<footer class="statusbar">
+  <span class="status-light" aria-hidden="true"></span><span id="topStatus" role="status">正在初始化工作台…</span>
+  <span class="shortcuts-hint"><kbd>Space</kbd> 播放 / 暂停 <kbd>←</kbd><kbd>→</kbd> 逐帧</span>
+  <button class="btn quiet small" id="taskDrawerOpen" popovertarget="taskDrawer" aria-haspopup="dialog"><i class="icon icon-queue" aria-hidden="true"></i>任务队列 <span class="count" id="taskActivity" hidden></span></button>
+</footer>
 
-<script src="/static/js/params.js?v=16"></script>
-<script src="/static/js/player.js?v=13"></script>
-<script src="/static/js/app.js?v=53"></script>
+<section class="task-drawer" id="taskDrawer" popover="auto" role="dialog" aria-labelledby="queueTitle">
+  <div class="queue-head">
+    <h2 id="queueTitle"><i class="icon icon-queue" aria-hidden="true"></i>任务队列</h2>
+    <button class="btn quiet small icon-only" popovertarget="taskDrawer" popovertargetaction="hide" aria-label="关闭任务队列" autofocus>×</button>
+  </div>
+  <div class="queue-tabs" aria-label="任务类型">
+    <button class="btn quiet queue-tab" data-queue="detect" aria-pressed="true" aria-controls="panelTaskDetect">检测 <span class="count" id="detectCount">0</span></button>
+    <button class="btn quiet queue-tab" data-queue="trim" aria-pressed="false" aria-controls="panelTaskTrim">裁剪 <span class="count" id="trimCount">0</span></button>
+  </div>
+    {% for kind, name in [('detect', '检测'), ('trim', '裁剪')] %}
+    <section class="task-panel" id="panelTask{{ kind|capitalize }}" aria-label="{{ name }}任务"{% if kind != 'detect' %} hidden{% endif %}>
+      <div class="queue-tools">
+        <div class="task-tools" data-col="{{ kind }}" aria-label="筛选{{ name }}任务">
+          <button type="button" class="chip active" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" class="chip" data-filter="running" aria-pressed="false">进行中</button>
+          <button type="button" class="chip" data-filter="done" aria-pressed="false">成功</button>
+          <button type="button" class="chip" data-filter="fail" aria-pressed="false">失败 / 取消</button>
+        </div>
+        <div class="task-total" hidden>
+          <div class="task-total-bar"><div class="progress-fill" id="{{ kind }}TotalFill"></div></div><span class="task-total-label" id="{{ kind }}TotalLabel"></span>
+          <button type="button" class="btn quiet small" data-interrupt-all disabled>全部中断</button><button type="button" class="btn quiet small" data-clear>清理已结束</button>
+        </div>
+      </div>
+      <div class="task-list" id="{{ kind }}TaskList"><div class="task-empty" id="{{ kind }}TaskEmpty">暂无{{ name }}任务</div></div>
+    </section>
+    {% endfor %}
+</section>
+
+<dialog class="modal" id="workspaceDialog" aria-labelledby="workspaceDialogTitle">
+  <div class="modal-head"><h2 id="workspaceDialogTitle">工作目录</h2><button class="btn icon-only quiet" data-close aria-label="关闭">×</button></div>
+  <div class="modal-body">
+    <label for="workspacePath">目录路径</label>
+    <div class="path-row"><input type="text" id="workspacePath" placeholder="输入工作目录路径" autocomplete="off" spellcheck="false" autofocus><button class="btn" id="workspaceBrowse" aria-haspopup="dialog">浏览…</button></div>
+    <div class="info-line" id="workspaceInfo" role="status"></div>
+  </div>
+  <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="workspaceLoad">载入目录</button></div>
+</dialog>
+
+<dialog class="modal" id="detectDialog" aria-labelledby="detectDialogTitle">
+  <div class="modal-head"><h2 id="detectDialogTitle">检测参数</h2><button class="btn icon-only quiet" data-close aria-label="关闭">×</button></div>
+  <div class="modal-body params" id="detectAdvanced"></div>
+  <div class="modal-foot"><button class="btn" data-close>完成</button></div>
+</dialog>
+
+<dialog class="modal" id="settingsDialog" aria-labelledby="settingsTitle">
+  <div class="modal-head"><h2 id="settingsTitle">批处理与缓存</h2><button class="btn icon-only quiet" data-close aria-label="关闭">×</button></div>
+  <div class="modal-body settings-body">
+    <section class="settings-section">
+      <h3>批处理</h3>
+      <div class="settings-field"><label for="param-batch_workers">并发数</label><input type="number" id="param-batch_workers" min="0" max="16" step="1" aria-describedby="workersHelp"></div>
+      <p class="panel-note" id="workersHelp">设为 0 时由服务自动决定并发数。</p>
+      <label class="chk"><input type="checkbox" id="skipCached">批量检测时跳过有效缓存</label>
+    </section>
+    <section class="settings-section">
+      <h3>检测结果缓存</h3>
+      <label class="chk"><input type="checkbox" id="param-cache_enabled">跨会话保留检测结果</label>
+      <div class="settings-field"><label for="param-cache_limit">条目上限（0 为不限）</label><input type="number" id="param-cache_limit" min="0" step="1"></div>
+      <p id="cacheStats" class="panel-note" role="status"></p>
+      <div class="cache-actions"><button class="btn small" id="btnRefreshCacheStats">刷新统计</button><button class="btn small" id="btnPruneCache">清理失效条目</button><button class="btn small danger" id="btnClearCache">清空缓存</button></div>
+    </section>
+  </div>
+  <div class="modal-foot"><button class="btn danger" id="resetSettings">恢复默认设置</button><button class="btn" data-close>完成</button></div>
+</dialog>
+
+<dialog class="modal" id="dirModal" aria-labelledby="dirModalTitle">
+  <div class="modal-head"><h2 id="dirModalTitle">选择目录</h2><button class="btn icon-only quiet" data-close aria-label="关闭">×</button></div>
+  <div class="modal-body"><div class="dir-current" id="dirCurrent" role="status"></div><div class="dir-list" id="dirList"></div></div>
+  <div class="modal-foot"><button class="btn" data-close>取消</button><button class="btn primary" id="dirChoose" disabled>选择当前目录</button></div>
+</dialog>
+
+<script src="/static/js/params.js?v=studio-1"></script>
+<script src="/static/js/player.js?v=momoi-1"></script>
+<script src="/static/js/app.js?v=studio-3"></script>
 </body>
 </html>

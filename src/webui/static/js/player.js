@@ -36,6 +36,7 @@ const Player = (function () {
   let pendingSeek = null;     // 待应用的 seek 时间（秒）
   let waveCacheCanvas = null; // 波形离屏缓存（视口未变时直接复用）
   let waveCacheKey = null;    // 波形缓存键
+  let timelineColors;
 
   const ZOOM_STEP = 1.15;      // 滚轮每格缩放倍数
   const WHEEL_PAN_RATIO = 0.08; // 普通滚轮每格平移量 = 可见窗口的 8%
@@ -70,7 +71,17 @@ const Player = (function () {
     els.startBadge = document.getElementById("startBadge");
     els.endBadge = document.getElementById("endBadge");
 
+    els.empty = document.getElementById("playerEmpty");
+    els.scrubRange = document.getElementById("scrubRange");
+    els.zoomIn = document.getElementById("zoomIn");
+    els.zoomOut = document.getElementById("zoomOut");
+    els.zoomReset = document.getElementById("zoomReset");
+    els.transport = [els.btnPlay, els.btnPrev, els.btnNext, els.zoomIn, els.zoomOut, els.zoomReset];
+
     els.btnPlay.addEventListener("click", togglePlay);
+    els.zoomIn.addEventListener("click", () => zoomAroundPlayhead(1 / 1.5));
+    els.zoomOut.addEventListener("click", () => zoomAroundPlayhead(1.5));
+    els.zoomReset.addEventListener("click", resetView);
     els.btnPrev.addEventListener("click", () => stepFrames(-1));
     els.btnNext.addEventListener("click", () => stepFrames(1));
     els.markerToggle.addEventListener("change", () => {
@@ -86,7 +97,6 @@ const Player = (function () {
 
     // 视频事件
     els.video.addEventListener("loadedmetadata", () => {
-      updateStageAspect();
       updateHud();
       render();
     });
@@ -106,21 +116,55 @@ const Player = (function () {
     });
     els.video.addEventListener("play", () => {
       exactImg = null; // 恢复 <video> 显示
-      els.btnPlay.textContent = "暂停";
+      updatePlayButton(true);
       render();
     });
     els.video.addEventListener("pause", () => {
-      els.btnPlay.textContent = "播放";
+      updatePlayButton(false);
     });
-    els.video.addEventListener("ended", () => { els.btnPlay.textContent = "播放"; });
+    els.video.addEventListener("ended", () => updatePlayButton(false));
+    els.video.addEventListener("error", () => {
+      if (info && !exactImg) showHud("浏览器无法直接播放此格式，可使用逐帧查看。");
+    });
     initScrubber();
     initZoomScroll();
     initScrubZoom();
+    updateTimelineColors();
+    new MutationObserver(() => {
+      updateTimelineColors();
+      drawWaveform();
+    }).observe(document.documentElement, { attributeFilter: ["data-theme"] });
     window.addEventListener("keydown", onKeydown);
     window.addEventListener("resize", () => render());
     if (window.ResizeObserver) {
       new ResizeObserver(() => render()).observe(els.stage);
     }
+  }
+
+  function updateTimelineColors() {
+    const style = getComputedStyle(els.scrubber);
+    timelineColors = {
+      wave: style.getPropertyValue("--wave").trim(),
+      ruler: style.getPropertyValue("--muted").trim(),
+      ticks: style.getPropertyValue("--quiet").trim(),
+    };
+    waveCacheKey = null;
+  }
+
+  function updatePlayButton(playing) {
+    const name = playing ? "暂停" : "播放";
+    els.btnPlay.setAttribute("aria-label", name);
+    els.btnPlay.title = name + "（空格）";
+    els.btnPlay.firstElementChild.classList.toggle("paused", playing);
+  }
+
+  function setPreviewState(status) {
+    els.stage.dataset.state = status;
+    els.empty.hidden = status !== "empty" && status !== "error";
+    els.playerLoading.hidden = status !== "loading";
+    els.transport.forEach((button) => { button.disabled = status !== "ready"; });
+    els.scrubber.tabIndex = status === "ready" ? 0 : -1;
+    els.scrubber.setAttribute("aria-disabled", String(status !== "ready"));
   }
 
   // ---------------- 加载 ----------------
@@ -129,6 +173,14 @@ const Player = (function () {
     stepToken++;                // 作废在途的逐帧/检测跳转请求
     path = vpath;
     info = null;
+    currentTime = 0;
+    scrubbing = false;
+    pendingSeek = null;
+    stepPending = 0;
+    pause();
+    els.video.removeAttribute("src");
+    els.video.load();
+    hideHud();
     markers = [];
     startMark = null;
     detectedMark = null;
@@ -146,7 +198,15 @@ const Player = (function () {
     // 元信息就绪前禁用依赖它的操作（设为起点 / 终点）
     if (els.btnSetAsStart) els.btnSetAsStart.disabled = true;
     if (els.btnSetAsEnd) els.btnSetAsEnd.disabled = true;
-    els.playerLoading.hidden = false;
+    els.videoMeta.textContent = "";
+    els.zoomView.style.width = "100%";
+    els.zoomView.style.left = "0";
+    setPreviewState(vpath ? "loading" : "empty");
+    updateHud();
+    updateStartBadge();
+    updateEndBadge();
+    render();
+    if (!vpath) return Promise.resolve(null);
     return fetch("/api/probe?path=" + encodeURIComponent(vpath))
       .then((r) => r.json())
       .then((data) => {
@@ -158,6 +218,7 @@ const Player = (function () {
         viewDur = data.duration;
         currentTime = 0;
         els.video.src = "/media?path=" + encodeURIComponent(vpath);
+        setPreviewState("ready");
         updateMeta();
         updateHud();
         updateStartBadge();
@@ -166,12 +227,9 @@ const Player = (function () {
         loadWaveform();
         return data;
       })
-      .finally(() => {
-        if (token === loadToken) {
-          els.playerLoading.hidden = true;
-          if (els.btnSetAsStart) els.btnSetAsStart.disabled = false;
-          if (els.btnSetAsEnd) els.btnSetAsEnd.disabled = false;
-        }
+      .catch((error) => {
+        if (token === loadToken) setPreviewState("error");
+        throw error;
       });
   }
 
@@ -188,7 +246,7 @@ const Player = (function () {
       setVideoTime(currentTime);
     }
     if (els.video.paused) {
-      els.video.play().catch(() => {});
+      els.video.play().catch(() => showHud("无法播放此视频，可使用逐帧查看。"));
     } else {
       els.video.pause();
     }
@@ -262,7 +320,7 @@ const Player = (function () {
     if (!info || !path) return;
     const fps = info.fps || 30;
     const t = Math.max(0, currentTime);
-    const frameOneBased = Math.round(t * fps) + 1;
+    const frameOneBased = Math.min(totalFrames(), Math.round(t * fps) + 1);
     const modeEl = document.getElementById("param-start_mode");
     const mode = (modeEl && modeEl.value) || "frame";
     startMark = { time: t, frameOneBased };
@@ -276,7 +334,6 @@ const Player = (function () {
     updateStartBadge();
     updateHud();
     render();
-    window.__onTrimParamFilled && window.__onTrimParamFilled("start_value");
   }
 
   // ---------------- 设为终点（区间裁剪） ----------------
@@ -286,7 +343,7 @@ const Player = (function () {
     if (!info || !path) return;
     const fps = info.fps || 30;
     const t = Math.max(0, currentTime);
-    const frameOneBased = Math.round(t * fps) + 1;
+    const frameOneBased = Math.min(totalFrames(), Math.round(t * fps) + 1);
     let modeEl = document.getElementById("param-end_mode");
     let mode = (modeEl && modeEl.value) || "none";
     if (mode === "none") {
@@ -305,7 +362,6 @@ const Player = (function () {
     updateEndBadge();
     updateHud();
     render();
-    window.__onTrimParamFilled && window.__onTrimParamFilled("end_value");
   }
 
   // ---------------- 清除终点 ----------------
@@ -351,7 +407,7 @@ const Player = (function () {
   }
 
   // ---------------- 检测标记 ----------------
-  function setDetected(data, videoPath) {
+  function setDetected(data, videoPath, jump = true) {
     if (!data || !data.detected) {
       markers = [];
       detectedMark = null;
@@ -359,38 +415,47 @@ const Player = (function () {
       render();
       return;
     }
-    if (videoPath && path !== videoPath) {
-      // 检测结果属于其他视频，不叠加到当前播放器
-      markers = [];
-      detectedMark = null;
-      return;
-    }
+    if (videoPath && path !== videoPath) return;
     markers = (data.points || []).map((p) => ({
       x: p.x, y: p.y, confidence: p.confidence, rgb: p.rgb, matched: p.matched,
     }));
     detectedMark = { time: data.timestamp, frameOneBased: data.frame + 1 };
-    // 跳转到检测帧并显示标记（以精确帧图像展示，不 seek <video>，避免连接占用）
-    if (info && path) {
-      pause();
-      const token = ++stepToken;
-      const t = data.timestamp;
-      fetchFrame(t)
-        .then((img) => {
-          if (token !== stepToken) return;
-          exactImg = img;
-          currentTime = t;
-          render();
-        })
-        .catch(() => {
-          // 精确帧获取失败时退化为直接跳转 <video> 位置
-          if (token === stepToken) {
-            exactImg = null;
-            currentTime = t;
-            setVideoTime(t);
-            render();
-          }
-        });
-    }
+    if (jump) jumpToDetected();
+    render();
+  }
+
+  function jumpToDetected() {
+    if (!info || !detectedMark) return;
+    pause();
+    const token = ++stepToken;
+    const t = detectedMark.time;
+    fetchFrame(t).catch(() => null).then((img) => {
+      if (token !== stepToken) return;
+      exactImg = img;
+      currentTime = t;
+      if (!img) setVideoTime(t);
+      if (t < viewStart || t > viewStart + viewDur) panTo(t - viewDur / 2);
+      updateHud();
+      render();
+    });
+  }
+
+  function syncRange() {
+    const readMark = (edge) => {
+      const mode = document.getElementById("param-" + edge + "_mode")?.value;
+      const raw = document.getElementById("param-" + edge + "_value")?.value;
+      if (!info || !raw || mode === "none") return null;
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0 || (mode === "frame" && (!Number.isInteger(value) || value < 1))) return null;
+      const fps = info.fps || 30;
+      const time = mode === "frame" ? (value - 1) / fps : value;
+      if (time > info.duration || (mode === "frame" && value > totalFrames())) return null;
+      return { time, frameOneBased: mode === "frame" ? value : Math.round(time * fps) + 1 };
+    };
+    startMark = readMark("start");
+    endMark = readMark("end");
+    updateStartBadge();
+    updateEndBadge();
     render();
   }
 
@@ -432,7 +497,7 @@ const Player = (function () {
   }
 
   function drawMarkers(ctx, rect) {
-    if (!markerVisible || !markers.length) return;
+    if (!markerVisible || !markers.length || !detectedMark || Math.abs(currentTime - detectedMark.time) > 0.5 / (info?.fps || 30)) return;
     const pts = markers.map((m) => ({
       x: rect.x + m.x * rect.scale, y: rect.y + m.y * rect.scale, m,
     }));
@@ -460,8 +525,15 @@ const Player = (function () {
       ctx.stroke();
       ctx.fillStyle = color;
       ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
-      ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
-      ctx.fillText("conf=" + m.confidence.toFixed(3), x + 18, y - 14);
+      ctx.font = '11px Consolas, monospace';
+      const label = m.confidence.toFixed(3);
+      const width = ctx.measureText(label).width + 8;
+      const left = x + 16 + width <= rect.x + rect.w ? x + 16 : Math.max(rect.x, x - width - 16);
+      const top = y - 15 >= rect.y ? y - 15 : y + 15;
+      ctx.fillStyle = "#10121de8";
+      ctx.fillRect(left, top, width, 15);
+      ctx.fillStyle = color;
+      ctx.fillText(label, left + 4, top + 11);
       ctx.restore();
     });
   }
@@ -486,6 +558,9 @@ const Player = (function () {
       }
     };
     els.scrubber.addEventListener("pointerdown", (ev) => {
+      if (!info || ev.button !== 0) return;
+      stepToken++;
+      exactImg = null;
       scrubbing = true;
       els.scrubber.setPointerCapture(ev.pointerId);
       setFromEvent(ev);
@@ -494,7 +569,9 @@ const Player = (function () {
       if (scrubbing) setFromEvent(ev);
     });
     els.scrubber.addEventListener("pointerup", (ev) => {
+      if (!scrubbing) return;
       scrubbing = false;
+      pendingSeek = null;
       setFromEvent(ev);  // 松开时做一次精确定位
     });
     els.scrubber.addEventListener("pointercancel", () => { scrubbing = false; });
@@ -524,7 +601,13 @@ const Player = (function () {
 
   function xToTime(x) {
     if (!info || viewDur <= 0) return viewStart || 0;
-    return viewStart + (x / els.scrubber.clientWidth) * viewDur;
+    return viewStart + Math.min(1, Math.max(0, x / els.scrubber.clientWidth)) * viewDur;
+  }
+
+  function zoomAroundPlayhead(factor) {
+    if (!viewDur) return;
+    const fraction = currentTime < viewStart || currentTime > viewStart + viewDur ? 0.5 : (currentTime - viewStart) / viewDur;
+    zoomAt(fraction * els.scrubber.clientWidth, factor);
   }
 
   // 锚点式缩放：保持鼠标下的时间点不动，拉长/缩短可见窗口
@@ -535,7 +618,7 @@ const Player = (function () {
     const ratio = Math.max(0, Math.min(1, x / W));
     const anchor = viewStart + ratio * viewDur;
     let nd = viewDur * factor;
-    nd = Math.max(viewDurMin(), Math.min(nd, dur));
+    nd = Math.min(dur, Math.max(viewDurMin(), nd));
     let ns = anchor - ratio * nd;
     ns = Math.max(0, Math.min(ns, dur - nd));
     viewStart = ns;
@@ -696,19 +779,22 @@ const Player = (function () {
   }
 
   function formatTick(sec, step) {
+    const decimalPlaces = Math.max(0, -Math.floor(Math.log10(step)));
+    const [whole, fraction] = sec.toFixed(decimalPlaces).split(".");
+    sec = Number(whole);
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     const s = Math.floor(sec % 60);
     const p = (n) => String(n).padStart(2, "0");
     let text = (h ? h + ":" : "") + p(m) + ":" + p(s);
-    if (step < 1) text += "." + Math.floor((sec % 1) * 10);
+    if (fraction) text += "." + fraction;
     return text;
   }
 
   // 高倍缩放时在波形顶部绘制时间刻度尺，便于精确定位
   function drawRuler(ctx, W, H) {
     const dur = info ? info.duration : 0;
-    if (!dur || viewDur > dur / 2) return;
+    if (!dur || !viewDur) return;
     const target = 90;  // 目标刻度间距（px）
     const raw = viewDur / (W / target);
     let step = 1;
@@ -716,17 +802,17 @@ const Player = (function () {
     for (const m of [1, 2, 5, 10]) {
       if (m * mag >= raw) { step = m * mag; break; }
     }
-    ctx.strokeStyle = "rgba(255,255,255,0.35)";
-    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.strokeStyle = timelineColors.ticks;
+    ctx.fillStyle = timelineColors.ruler;
     ctx.font = '9px "Segoe UI", "Microsoft YaHei", monospace';
     ctx.beginPath();
     const first = Math.ceil(viewStart / step) * step;
     for (let t = first; t <= viewStart + viewDur + 1e-6; t += step) {
       const x = (t - viewStart) / viewDur * W;
       if (x < 0 || x > W) continue;
-      ctx.moveTo(x, 5);
-      ctx.lineTo(x, 11);
-      ctx.fillText(formatTick(t, step), x + 3, 9);
+      ctx.moveTo(x + 0.5, 12);
+      ctx.lineTo(x + 0.5, 17);
+      ctx.fillText(formatTick(t + step * 1e-6, step), x + 4, 11);
     }
     ctx.stroke();
   }
@@ -754,7 +840,15 @@ const Player = (function () {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     drawRuler(ctx, W, H);
-    if (!data || !data.peaks || !data.peaks.length) return;
+    if (data && data.peaks && data.peaks.length) drawPeaks(ctx, data, W, H);
+    waveCacheCanvas = document.createElement("canvas");
+    waveCacheCanvas.width = cv.width;
+    waveCacheCanvas.height = cv.height;
+    waveCacheCanvas.getContext("2d").drawImage(cv, 0, 0);
+    waveCacheKey = key;
+  }
+
+  function drawPeaks(ctx, data, W, H) {
     const dataStart = data.start, dataEnd = data.end;
     const dataSpan = dataEnd - dataStart;
     const peaks = data.peaks;
@@ -762,7 +856,7 @@ const Player = (function () {
     const top = 16;  // 波形区从刻度尺下方开始
     const mid = top + (H - top - 4) / 2;
     const amp = (H - top - 8) / 2;
-    ctx.fillStyle = "rgba(120,180,255,0.6)";
+    ctx.fillStyle = timelineColors.wave;
     for (let x = 0; x < W; x++) {
       const t0 = viewStart + (x / W) * viewDur;
       const t1 = viewStart + ((x + 1) / W) * viewDur;
@@ -782,12 +876,6 @@ const Player = (function () {
       const yBot = mid - mn * amp;
       ctx.fillRect(x, yTop, 1, Math.max(1, yBot - yTop));
     }
-    // 缓存本次结果（视口不变时直接复用）
-    waveCacheCanvas = document.createElement("canvas");
-    waveCacheCanvas.width = cv.width;
-    waveCacheCanvas.height = cv.height;
-    waveCacheCanvas.getContext("2d").drawImage(cv, 0, 0);
-    waveCacheKey = key;
   }
 
   // 只更新随播放头变化的动态部分（拖动/播放时高频调用，成本最低）
@@ -798,7 +886,7 @@ const Player = (function () {
       ? Math.max(0, Math.min(100, ((currentTime - viewStart) / viewDur) * 100))
       : 0;
     els.scrubFill.style.width = pct + "%";
-    els.scrubThumb.style.left = "calc(" + pct + "% - 1.5px)";
+    els.scrubThumb.style.left = Math.max(0, Math.min(els.scrubber.clientWidth - 2, pct / 100 * els.scrubber.clientWidth)) + "px";
   }
 
   function drawScrubber() {
@@ -807,8 +895,15 @@ const Player = (function () {
     // 标记与缩略条只随视口变化（视图未变时保持不变，无需每帧重建）
     els.scrubMarks.innerHTML = "";
     const marks = [];
+    const rangeEnd = endMark ? endMark.time : dur;
+    const toEnd = document.getElementById("param-end_mode")?.value === "none";
+    const left = startMark && viewDur ? Math.max(0, (startMark.time - viewStart) / viewDur * 100) : 0;
+    const right = viewDur ? Math.min(100, (rangeEnd - viewStart) / viewDur * 100) : 0;
+    els.scrubRange.hidden = !startMark || (!endMark && !toEnd) || right <= left;
+    els.scrubRange.style.left = left + "%";
+    els.scrubRange.style.width = Math.max(0, right - left) + "%";
     if (detectedMark && dur > 0) marks.push({ t: detectedMark.time, cls: "detected", label: "检测帧" });
-    if (startMark && dur > 0) marks.push({ t: startMark.time, cls: "captured", label: "起点" });
+    if (startMark && dur > 0 && (!detectedMark || startMark.frameOneBased !== detectedMark.frameOneBased)) marks.push({ t: startMark.time, cls: "captured", label: "起点" });
     if (endMark && dur > 0) marks.push({ t: endMark.time, cls: "end", label: "终点" });
     marks.forEach((mk) => {
       const p = (viewDur > 0) ? ((mk.t - viewStart) / viewDur) * 100 : -1;
@@ -829,29 +924,22 @@ const Player = (function () {
   }
 
   // ---------------- 信息显示 ----------------
-  // 把视频宽高比写入根节点 --ar：.player-card / .task-panels 以「52vh × --ar」限宽，
-  // 舞台经 aspect-ratio 与视频同比例，宽屏下不再出现左右黑边。
-  function updateStageAspect() {
-    const vw = els.video.videoWidth, vh = els.video.videoHeight;
-    if (!vw || !vh) return;
-    document.documentElement.style.setProperty("--ar", (vw / vh).toFixed(4));
-  }
-
   function updateHud() {
     const dur = info ? info.duration : 0;
     els.timecode.textContent = formatTime(currentTime) + " / " + formatTime(dur);
     const total = totalFrames();
     const idx = Math.round(currentTime * (info ? info.fps : 30));
-    els.frameInfo.textContent =
+    els.frameInfo.textContent = info ?
       "帧 " + Math.min(idx + 1, Math.max(total, 1)) + " / " + total +
-      (exactImg ? " · 精确帧" : "");
+      (exactImg ? " · 精确帧" : "") : "帧 — / —";
+    els.scrubber.setAttribute("aria-valuemax", dur.toFixed(3));
+    els.scrubber.setAttribute("aria-valuenow", Math.min(dur, currentTime).toFixed(3));
+    els.scrubber.setAttribute("aria-valuetext", formatTime(currentTime));
   }
 
   function updateMeta() {
     if (!info) return;
-    els.videoMeta.textContent =
-      info.width + "×" + info.height + " @ " + info.fps.toFixed(2) + "fps · " +
-      info.codec + " · " + info.nb_frames + " 帧 · 时长 " + formatTime(info.duration);
+    els.videoMeta.textContent = info.width + "×" + info.height + " · " + info.fps.toFixed(2) + " fps · " + info.codec;
   }
 
   function updateStartBadge() {
@@ -885,26 +973,36 @@ const Player = (function () {
   // ---------------- 快捷键 ----------------
   function onKeydown(e) {
     const tag = (e.target.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "select" || tag === "textarea") return;
-    if (e.target.isContentEditable) return;
-    if (e.code === "ArrowLeft") {
+    if (!info || e.isComposing || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target.isContentEditable || e.target.closest?.("input, select, textarea, dialog, [popover]")) return;
+    if (e.code === "ArrowLeft" || (e.target === els.scrubber && e.code === "ArrowDown")) {
       e.preventDefault();
       stepFrames(-1);
-    } else if (e.code === "ArrowRight") {
+    } else if (e.code === "ArrowRight" || (e.target === els.scrubber && e.code === "ArrowUp")) {
       e.preventDefault();
       stepFrames(1);
+    } else if (e.target === els.scrubber && ["Home", "End"].includes(e.code)) {
+      e.preventDefault();
+      const frame = Math.round(currentTime * (info.fps || 30));
+      stepFrames(e.code === "Home" ? -frame : totalFrames() - frame - 1);
     } else if (e.code === "Space") {
+      if (e.target.closest?.("button, a, summary")) return;
       e.preventDefault();
       togglePlay();
+    } else if (!e.repeat && e.code === "KeyI") {
+      setAsStart();
+    } else if (!e.repeat && e.code === "KeyO") {
+      setAsEnd();
     }
   }
 
   function formatTime(sec) {
     if (!isFinite(sec) || sec < 0) sec = 0;
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = Math.floor(sec % 60);
-    const ms = Math.floor((sec % 1) * 1000);
+    const elapsed = Math.round(sec * 1000);
+    const h = Math.floor(elapsed / 3600000);
+    const m = Math.floor((elapsed % 3600000) / 60000);
+    const s = Math.floor((elapsed % 60000) / 1000);
+    const ms = elapsed % 1000;
     const p = (n) => String(n).padStart(2, "0");
     return p(h) + ":" + p(m) + ":" + p(s) + "." + String(ms).padStart(3, "0");
   }
@@ -912,6 +1010,8 @@ const Player = (function () {
   return {
     init,
     loadVideo,
+    syncRange,
+    jumpToDetected,
     clearEndMark,
     setDetected,
     clearDetected,

@@ -4,9 +4,14 @@
 const state = {
   workspace: "",
   outputDir: "",
+  outputWritable: false,
+  tree: [],
+  closedFolders: new Set(),
+  previewLoad: 0,
   currentVideo: null,      // 当前选中视频绝对路径
   video: null,             // 当前视频元信息（duration/fps/nb_frames），供参数范围校验
   jobs: { detect: null, trim: null, batch: null },  // 正在运行的主流程任务 job_id（单文件检测/裁剪、批量）
+  submitting: { detect: false, trim: false, batch: false },
   retryQueues: { detect: [], trim: [] },  // 重试排队：每列待派发的任务（等待中徽章）
   retryRunning: { detect: new Set(), trim: new Set() },  // 列 -> 运行中的重试任务集合（并发上限用）
   sel: new Set(),          // 批处理选择的视频路径集合
@@ -34,7 +39,10 @@ function basename(p) {
 
 function setStatus(text) {
   const el = document.getElementById("topStatus");
-  if (el) el.textContent = text;
+  if (el) {
+    el.textContent = text;
+    el.title = text;
+  }
 }
 
 // ---------------- 工作区 ----------------
@@ -48,89 +56,141 @@ async function refreshWorkspace() {
 }
 
 async function loadWorkspace(path) {
-  if (!path) return;
   const prevWs = state.workspace;
-  const res = await fetch("/api/workspace", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
-  const data = await res.json();
-  if (!data.ok) return;
+  let data;
+  try {
+    const res = await fetch("/api/workspace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    data = await res.json();
+  } catch {
+    data = { message: "读取工作目录失败，请重试。" };
+  }
+  if (!data.ok) {
+    document.getElementById("workspaceInfo").textContent = data.message || "无法载入工作目录";
+    setStatus(data.message || "无法载入工作目录");
+    return false;
+  }
   state.workspace = data.path;
   document.getElementById("workspacePath").value = data.path;
   const info = document.getElementById("workspaceInfo");
   info.innerHTML =
     `<span class="ok">✓ 已载入</span> · 目录可写：` +
     (data.writable ? '<span class="ok">是</span>' : '<span class="bad">否</span>');
-  renderFileTree(data.tree);
-  // 切换了工作区则清空批处理选择，否则重建树后恢复选择高亮
-  if (prevWs && prevWs !== data.path) clearSelection();
-  else renderSelection();
-  setStatus("工作区已载入，请选择视频");
+  const directory = document.getElementById("workspaceName");
+  directory.textContent = basename(data.path.replace(/[\\/]+$/, "")) || data.path;
+  document.getElementById("workspaceOpen").title = data.path;
+  document.getElementById("workspaceRefresh").disabled = false;
+  document.getElementById("fileSearch").disabled = false;
+  state.tree = data.tree;
+  if (prevWs !== data.path) {
+    state.sel.clear();
+    state.selAnchor = null;
+    state.closedFolders.clear();
+    document.getElementById("fileSearch").value = "";
+  }
+  renderFileTree();
+  setStatus("已载入工作目录 · " + directory.textContent);
   scheduleSave();
+  return true;
 }
 
 // ---------------- 文件树 ----------------
 // 仅渲染视频文件（非视频一律隐藏）
-function renderFileTree(nodes) {
+function renderFileTree() {
   const container = document.getElementById("fileTree");
+  const query = document.getElementById("fileSearch").value.trim().toLocaleLowerCase();
   const ul = document.createElement("ul");
   ul.className = "tree";
-  (nodes || []).forEach((n) => {
-    const li = renderNode(n);
+  const videos = new Set();
+  state.tree.forEach((node) => {
+    const li = renderNode(node, query, videos);
     if (li) ul.appendChild(li);
   });
-  container.innerHTML = "";
+  container.replaceChildren();
+  document.getElementById("mediaCount").textContent = videos.size;
+  for (const path of state.sel) {
+    if (!videos.has(path)) state.sel.delete(path);
+  }
+  if (state.currentVideo && !videos.has(state.currentVideo)) {
+    state.previewLoad++;
+    state.currentVideo = null;
+    state.video = null;
+    Player.loadVideo(null);
+    renderPreview();
+    showDetectResult(null);
+    clearTrimRange();
+  }
   if (!ul.childNodes.length) {
     const empty = document.createElement("div");
     empty.className = "placeholder";
-    empty.textContent = "（该工作区没有视频文件）";
+    empty.textContent = query ? "没有匹配的视频" : "此目录没有视频文件";
     container.appendChild(empty);
   } else {
     container.appendChild(ul);
   }
+  renderSelection();
 }
 
-function renderNode(node) {
+function renderNode(node, query, videos, directoryMatches = false) {
+  const matches = directoryMatches || node.name.toLocaleLowerCase().includes(query);
   if (node.type === "dir") {
     const ul = document.createElement("ul");
-    let count = 0;
-    (node.children || []).forEach((c) => {
-      const li = renderNode(c);
-      if (li) { ul.appendChild(li); count++; }
+    (node.children || []).forEach((child) => {
+      const li = renderNode(child, query, videos, matches);
+      if (li) ul.appendChild(li);
     });
-    if (count === 0) return null;
+    if (!ul.childElementCount) return null;
     const li = document.createElement("li");
-    li.className = "tree-dir open";
-    const row = document.createElement("div");
+    li.className = "tree-dir";
+    const row = document.createElement("button");
     row.className = "tree-row dir";
     row.innerHTML =
-      '<span class="caret"></span><span class="tree-name">' + esc(node.name) +
-      '</span><span class="tree-count">' + count + "</span>";
+      '<i class="icon icon-chevron" aria-hidden="true"></i><i class="icon icon-folder" aria-hidden="true"></i><span class="tree-name">' + esc(node.name) + '</span>';
+    row.title = node.path;
+    const setOpen = (open) => {
+      li.classList.toggle("open", open);
+      row.setAttribute("aria-expanded", String(open));
+    };
+    setOpen(!!query || !state.closedFolders.has(node.path));
     li.appendChild(row);
     li.appendChild(ul);
-    row.addEventListener("click", () => li.classList.toggle("open"));
+    row.addEventListener("click", () => {
+      const open = !li.classList.contains("open");
+      setOpen(open);
+      if (!query) {
+        if (open) state.closedFolders.delete(node.path);
+        else state.closedFolders.add(node.path);
+      }
+    });
     return li;
   }
   // 仅渲染视频文件（非视频一律隐藏）；下方分支据此不再做 is_video 判断
   if (!node.is_video) return null;
+  videos.add(node.path);
+  if (!matches) return null;
   const li = document.createElement("li");
   li.className = "tree-file video";
   const row = document.createElement("div");
   row.className = "tree-row file";
   row.dataset.path = node.path;
   const ext = (node.ext || "").replace(".", "").toUpperCase();
-  row.innerHTML =
-    '<span class="tree-dot vid"></span>' +
-    '<span class="tree-name">' + esc(node.name) + "</span>" +
-    '<span class="tree-meta">' + ext + "</span>";
+  row.innerHTML = '<input type="checkbox"><button class="tree-open"><i class="icon icon-film" aria-hidden="true"></i><span class="tree-name">' + esc(node.name) + '</span><span class="tree-meta">' + esc(ext) + '</span></button>';
+  const checkbox = row.querySelector("input");
+  const openButton = row.querySelector("button");
+  checkbox.setAttribute("aria-label", "加入批处理：" + node.name);
+  openButton.title = node.path;
   li.appendChild(row);
-  row.addEventListener("click", (e) => {
-    if (e.ctrlKey || e.metaKey) { toggleSelect(node.path); return; }  // Ctrl：单选切换
-    if (e.shiftKey) { rangeSelect(node.path); return; }               // Shift：区间选择
-    selectOnly(node.path);                                            // 普通点击：单选并载入播放器
-    selectVideo(node.path, row);
+  checkbox.addEventListener("click", (event) => {
+    if (event.shiftKey) rangeSelect(node.path);
+    else toggleSelect(node.path);
+  });
+  openButton.addEventListener("click", (event) => {
+    if (event.shiftKey) rangeSelect(node.path);
+    else if (event.ctrlKey || event.metaKey) toggleSelect(node.path);
+    else selectVideo(node.path);
   });
   return li;
 }
@@ -145,13 +205,6 @@ function videoRows() {
     if (p) out.push({ path: p, el: li });
   });
   return out;
-}
-
-function selectOnly(path) {
-  state.sel.clear();
-  state.sel.add(path);
-  state.selAnchor = path;
-  renderSelection();
 }
 
 function toggleSelect(path) {
@@ -170,14 +223,12 @@ function rangeSelect(path) {
   if (anchor < 0) anchor = idx;
   const lo = Math.min(anchor, idx);
   const hi = Math.max(anchor, idx);
-  state.sel.clear();
   for (let i = lo; i <= hi; i++) state.sel.add(rows[i].path);
   state.selAnchor = path;
   renderSelection();
 }
 
 function selectAll() {
-  state.sel.clear();
   const rows = videoRows();
   rows.forEach((r) => state.sel.add(r.path));
   state.selAnchor = rows.length ? rows[0].path : null;
@@ -193,30 +244,52 @@ function clearSelection() {
 function renderSelection() {
   const rows = videoRows();
   const set = state.sel;
-  rows.forEach((r) => r.el.classList.toggle("selected", set.has(r.path)));
+  rows.forEach(({ path, el }) => {
+    el.classList.toggle("selected", set.has(path));
+    el.querySelector("input").checked = set.has(path);
+    const active = path === state.currentVideo;
+    el.querySelector(".tree-row").classList.toggle("active", active);
+    if (active) el.querySelector("button").setAttribute("aria-current", "true");
+    else el.querySelector("button").removeAttribute("aria-current");
+  });
   const el = document.getElementById("selCount");
   if (el) el.textContent = "已选 " + state.sel.size + " 个";
+  document.getElementById("btnSelectAll").disabled = !rows.some(({ path }) => !set.has(path));
+  document.getElementById("btnClearSel").disabled = !set.size;
   updateActions();
 }
 
-async function selectVideo(vpath, rowEl) {
-  document.querySelectorAll("#fileTree .tree-row.file.active").forEach((r) => r.classList.remove("active"));
-  if (rowEl) rowEl.classList.add("active");
+function renderPreview(error) {
+  const name = document.getElementById("videoName");
+  name.hidden = !state.currentVideo;
+  name.textContent = state.currentVideo ? basename(state.currentVideo) : "";
+  name.title = state.currentVideo || "";
+  document.getElementById("previewMessage").textContent = error ? "无法读取预览" : "选择视频开始编辑";
+  document.getElementById("previewHint").textContent = error || "点击素材名称预览，勾选复选框加入批处理。";
+}
+
+async function selectVideo(vpath) {
+  if (state.currentVideo === vpath && state.video) return;
+  const load = ++state.previewLoad;
   state.currentVideo = vpath;
   state.video = null;
+  renderPreview();
+  showDetectResult(null);
+  renderSelection();
   // 起点 / 终点随视频而异：切换视频先清空，避免旧视频端点被误用于新视频
   clearTrimRange();
   setStatus("正在加载视频…");
   try {
     await Player.loadVideo(vpath);
-    if (state.currentVideo !== vpath) return;  // 已切换到其他视频
+    if (load !== state.previewLoad) return;
     state.video = Player.getInfo();  // 供 validateTrim 做范围校验（时长/帧率/总帧数）
     applyBatchResultForVideo(vpath);
     setStatus("视频已加载，可开始检测或裁剪");
   } catch (e) {
-    if (state.currentVideo !== vpath) return;
+    if (load !== state.previewLoad) return;
     state.video = null;
-    setStatus("视频加载失败");
+    renderPreview(e.message);
+    setStatus("视频加载失败 · " + e.message);
   }
   updateActions();
 }
@@ -234,18 +307,19 @@ function clearTrimRange() {
 // 填入 trimmer 裁剪起点 + 在播放器加载检测标记并在 panelDetect 中展示。
 async function applyBatchResultForVideo(vpath) {
   if (state.currentVideo !== vpath) return;  // 已切换到其他视频
+  const load = state.previewLoad;
   let r = state.batchDetectResults[vpath] || null;
   let cached = true;
   if (!r) {
     r = await fetchCachedDetect(vpath);
-    if (r === null || state.currentVideo !== vpath) return;  // 无缓存或已切换视频
+    if (r === null || load !== state.previewLoad) return;
   } else {
     // 结果已在会话内（可能来自启动时恢复的持久化缓存）：
     // 仅当本会话真正执行过该文件的检测时，才视为「批量检测结果」，否则视为「缓存」
     cached = !state.batchRuns.has(vpath);
     // 使用会话内结果前向后端确认文件仍未被替换 / 修改
     const versions = await fetchFileVersions([vpath]);
-    if (state.currentVideo !== vpath) return;
+    if (load !== state.previewLoad) return;
     if (versions && !resultMatchesVersion(r, versions[vpath])) {
       delete state.batchDetectResults[vpath];
       state.batchRuns.delete(vpath);
@@ -260,19 +334,14 @@ async function applyBatchResultForVideo(vpath) {
   }
   state.batchDetectResults[vpath] = r;
   renderDetectResult(r, cached ? "缓存" : null);
+  showDetectResult(r, cached);
   if (r.detected && r.frame !== null && r.frame !== undefined) {
-    setParam("start_mode", "frame");
-    setParam("start_value", r.frame + 1);
-    Player.setDetected(r, vpath);
-    const row = rowOf("start_value");
-    if (row) {
-      const tip = document.createElement("div");
-      tip.className = "param-tip";
-      tip.textContent =
-        "已读取" + (cached ? "缓存" : "批量") + "检测结果：帧 #" + (r.frame + 1) + " @ " +
-        (r.timestamp !== null && r.timestamp !== undefined ? r.timestamp.toFixed(3) : "?") + "s（可修改）";
-      if (!row.querySelector(".param-tip")) row.appendChild(tip);
+    const useAsStart = !document.getElementById("param-start_value").value;
+    if (useAsStart) {
+      setParam("start_mode", "frame");
+      setParam("start_value", r.frame + 1);
     }
+    Player.setDetected(r, vpath, useAsStart);
     setStatus("已载入检测结果，可查看或裁剪");
   } else {
     Player.clearDetected();
@@ -455,24 +524,32 @@ async function refreshOutput() {
   const data = await res.json();
   if (data.path) {
     state.outputDir = data.path;
+    state.outputWritable = data.writable;
     document.getElementById("outputPath").value = data.path;
     renderOutputInfo(data);
   }
 }
 
 async function setOutputDir(path) {
-  if (!path) return;
-  const res = await fetch("/api/output-dir", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch("/api/output-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    data = await res.json();
+  } catch {
+    data = { message: "设置输出目录失败，请重试。" };
+  }
   if (!data.ok) {
+    state.outputWritable = false;
     renderOutputInfo({ path, writable: false, message: data.message });
+    updateActions();
     return;
   }
   state.outputDir = data.path;
+  state.outputWritable = data.writable;
   document.getElementById("outputPath").value = data.path;
   renderOutputInfo(data);
   scheduleSave();
@@ -481,45 +558,59 @@ async function setOutputDir(path) {
 
 function renderOutputInfo(data) {
   const el = document.getElementById("outputInfo");
+  document.getElementById("outputPath").title = data.path || "";
   if (!data.writable) {
     el.innerHTML =
       '<span class="bad">✗ 不可写</span> <span class="muted-text">' +
       esc(data.message || "该目录不可写") + "</span>";
   } else {
-    el.innerHTML = '<span class="ok">✓ 可写</span> · 检测与裁剪结果将保存到该目录';
+    el.innerHTML = '<span class="ok">● 目录可写</span>';
   }
 }
 
 // ---------------- 目录浏览弹窗 ----------------
 let dirTarget = "workspace";
 let dirCurrent = "";
+let dirRequest = 0;
 
 function openDirModal(target) {
   dirTarget = target;
   const start = target === "workspace"
     ? (state.workspace || "")
     : (state.outputDir || "");
-  document.getElementById("dirModal").hidden = false;
+  document.getElementById("dirModal").showModal();
   document.getElementById("dirModalTitle").textContent =
     target === "workspace" ? "选择工作目录" : "选择输出目录";
   loadDirList(start);
 }
 
 function closeDirModal() {
-  document.getElementById("dirModal").hidden = true;
+  document.getElementById("dirModal").close();
 }
 
 async function loadDirList(p) {
-  if (!p) p = "";
-  const res = await fetch("/api/list-dir?path=" + encodeURIComponent(p));
-  const data = await res.json();
-  if (!data.ok) return;
-  dirCurrent = data.path;
-  document.getElementById("dirCurrent").textContent = data.path;
+  const request = ++dirRequest;
+  const current = document.getElementById("dirCurrent");
   const list = document.getElementById("dirList");
+  const choose = document.getElementById("dirChoose");
+  choose.disabled = true;
+  dirCurrent = "";
+  current.textContent = "正在读取目录…";
+  let data;
+  try {
+    const res = await fetch("/api/list-dir?path=" + encodeURIComponent(p || ""));
+    data = await res.json();
+  } catch {
+    data = { message: "读取目录失败，请重试。" };
+  }
+  if (request !== dirRequest || !document.getElementById("dirModal").open) return;
+  if (!data.ok) { current.textContent = data.message || "无法读取目录"; return; }
+  dirCurrent = data.path;
+  current.textContent = data.path;
+  choose.disabled = false;
   list.innerHTML = "";
   if (data.parent && data.parent !== data.path) {
-    const up = document.createElement("div");
+    const up = document.createElement("button");
     up.className = "dir-item up";
     up.textContent = ".. · 上级目录";
     up.addEventListener("click", () => loadDirList(data.parent));
@@ -528,14 +619,14 @@ async function loadDirList(p) {
   if (!data.subdirs.length) {
     const empty = document.createElement("div");
     empty.className = "dir-empty";
-    empty.textContent = "（该目录下没有子目录）";
+    empty.textContent = "此目录没有子目录";
     list.appendChild(empty);
   }
   data.subdirs.forEach((s) => {
-    const item = document.createElement("div");
+    const item = document.createElement("button");
     item.className = "dir-item";
     item.innerHTML = '<span class="caret">▸</span><span class="tree-name">' + esc(s) + "</span>";
-    item.addEventListener("click", () => loadDirList(joinPath(dirCurrent, s)));
+    item.addEventListener("click", () => loadDirList(joinPath(data.path, s)));
     list.appendChild(item);
   });
 }
@@ -548,19 +639,36 @@ function chooseCurrentDir() {
   if (!dirCurrent) return;
   closeDirModal();
   if (dirTarget === "workspace") {
-    loadWorkspace(dirCurrent);
+    submitWorkspace(dirCurrent);
   } else {
     setOutputDir(dirCurrent);
   }
 }
 
+async function submitWorkspace(path) {
+  if (await loadWorkspace(path.trim())) document.getElementById("workspaceDialog").close();
+}
+
+function showValidationError(errors, dialogId) {
+  setStatus(errors[0]);
+  const error = document.querySelector(dialogId ? "#detectParams .param-row.error, #detectAdvanced .param-row.error" : "#trimParams .param-row.error");
+  if (!error) return;
+  const dialog = error.closest("dialog");
+  if (dialog && dialog.id === dialogId && !dialog.open) dialog.showModal();
+  const group = error.closest(".param-group.folded");
+  if (group) group.querySelector(".param-group-head").click();
+  error.querySelector("input, select")?.focus();
+}
+
 // ---------------- 检测流程 ----------------
 async function runDetect() {
   // 前置校验不通过时静默返回（失败反馈由任务中心 / 状态栏承担，不再弹右下角提示）
-  if (state.jobs.detect) return;
+  if (state.jobs.detect || state.submitting.detect) return;
   if (!state.currentVideo) return;
   const v = validateDetect(state);
-  if (v.errors.length) return;
+  if (v.errors.length) { showValidationError(v.errors, "detectDialog"); return; }
+  state.submitting.detect = true;
+  updateActions();
   setStatus("检测中…");
   const task = addTask("detect", state.currentVideo,
     { path: state.currentVideo, params: v.params });
@@ -579,17 +687,22 @@ async function runDetect() {
     openSSE(task.jobId, "detect");
   } catch (e) {
     finalizeTask(task, "fail", ["网络错误：" + e.message]);
+  } finally {
+    state.submitting.detect = false;
+    updateActions();
   }
 }
 
 // ---------------- 裁剪流程 ----------------
 async function runTrim() {
   // 前置校验不通过时静默返回（失败反馈由任务中心 / 状态栏承担，不再弹右下角提示）
-  if (state.jobs.trim) return;
+  if (state.jobs.trim || state.submitting.trim) return;
   if (!state.currentVideo) return;
   if (!state.outputDir) return;
   const v = validateTrim(state);
-  if (v.errors.length) return;
+  if (v.errors.length) { showValidationError(v.errors); return; }
+  state.submitting.trim = true;
+  updateActions();
   setStatus("裁剪中…");
   const task = addTask("trim", state.currentVideo,
     { path: state.currentVideo, output_dir: state.outputDir, params: v.params });
@@ -620,6 +733,9 @@ async function runTrim() {
     openSSE(task.jobId, "trim");
   } catch (e) {
     finalizeTask(task, "fail", ["网络错误：" + e.message]);
+  } finally {
+    state.submitting.trim = false;
+    updateActions();
   }
 }
 
@@ -675,9 +791,13 @@ function buildTaskRow(t) {
   const bInterrupt = mkTaskBtn("中断", "中断该任务");
   const bRetry = mkTaskBtn("重试", "重新执行该任务");
   const bDel = mkTaskBtn("删除", "从列表移除该任务");
+  const bLog = mkTaskBtn("日志", "展开或收起任务日志");
+  bLog.disabled = false;
+  bLog.setAttribute("aria-expanded", "false");
   actions.appendChild(bInterrupt);
   actions.appendChild(bRetry);
   actions.appendChild(bDel);
+  actions.appendChild(bLog);
 
   row.appendChild(head);
   row.appendChild(bar);
@@ -688,19 +808,14 @@ function buildTaskRow(t) {
 
   const els = { row, fill, badge, time, detail, log,
                 interrupt: bInterrupt, retry: bRetry, del: bDel };
-  // 点击卡片任意处展开 / 收起日志；按钮点击不触发切换（由各自处理器接管）
-  row.addEventListener("click", (ev) => {
-    if (ev.target.closest("button")) return;
-    toggleTaskLog(t);
+  bLog.addEventListener("click", () => {
+    const collapsed = log.classList.toggle("collapsed");
+    bLog.setAttribute("aria-expanded", String(!collapsed));
   });
   bInterrupt.addEventListener("click", () => interruptTask(t));
   bRetry.addEventListener("click", () => retryTask(t));
   bDel.addEventListener("click", () => removeTask(t));
   return els;
-}
-
-function toggleTaskLog(t) {
-  taskEls(t).log.classList.toggle("collapsed");
 }
 
 function addTask(col, path, payload, init) {
@@ -714,7 +829,12 @@ function addTask(col, path, payload, init) {
   }, init || {});
   tasksOf(col).push(t);
   t._el = buildTaskRow(t);
-  refreshTaskVisibility(t);
+  if (payload && (!init?.index || init.index === 1) && !document.getElementById("taskDrawer").matches(":popover-open")) {
+    selectTaskTab(col);
+    switchFilter(col, "all");
+  } else {
+    refreshTaskFilterView(t);
+  }
   updateColumnTotal(col);
   return t;
 }
@@ -749,6 +869,12 @@ function clearFinishedTasks(col) {
 
 function updateColumnTotal(col) {
   const arr = tasksOf(col);
+  document.getElementById(col + "Count").textContent = arr.length;
+  const active = [...tasksOf("detect"), ...tasksOf("trim")].filter((task) => task.status === "pending" || task.status === "running").length;
+  const activity = document.getElementById("taskActivity");
+  const activityLabel = active ? `${active} 项进行中` : "";
+  if (activity.textContent !== activityLabel) activity.textContent = activityLabel;
+  activity.hidden = !active;
   const fill = document.getElementById(col === "detect" ? "detectTotalFill" : "trimTotalFill");
   const label = document.getElementById(col === "detect" ? "detectTotalLabel" : "trimTotalLabel");
   const empty = document.getElementById(col === "detect" ? "detectTaskEmpty" : "trimTaskEmpty");
@@ -756,12 +882,12 @@ function updateColumnTotal(col) {
   // 「全部中断」可用性跟随本列是否存在等待中 / 运行中任务
   const stopAll = box ? box.querySelector("[data-interrupt-all]") : null;
   if (stopAll) stopAll.disabled = !arr.some((t) => t.status === "pending" || t.status === "running");
-  if (empty) empty.hidden = arr.length > 0;
   if (!arr.length) {
     // 无任务：整体隐藏总进度区域，避免空轨道像"坏了"
     if (box) box.hidden = true;
     if (fill) { fill.style.width = "0%"; fill.classList.remove("full", "warn", "running"); }
     if (label) label.textContent = "";
+    if (empty) empty.hidden = false;
     return;
   }
   if (box) box.hidden = false;
@@ -795,7 +921,7 @@ function updateColumnTotal(col) {
     fill.classList.toggle("running", running);
   }
   // 标签 = 成功数/总数，失败不再计入分子
-  if (label) label.textContent = success + "/" + base.length;
+  if (label) label.textContent = "成功 " + success + "/" + base.length;
 }
 
 // ---------------- 筛选 ----------------
@@ -803,7 +929,9 @@ function switchFilter(col, f) {
   state.filters[col] = f;
   const tools = document.querySelector(`.task-tools[data-col="${col}"]`);
   if (tools) tools.querySelectorAll(".chip").forEach((c) => {
-    c.classList.toggle("active", c.dataset.filter === f);
+    const active = c.dataset.filter === f;
+    c.classList.toggle("active", active);
+    c.setAttribute("aria-pressed", String(active));
   });
   tasksOf(col).forEach(refreshTaskVisibility);
   refreshGroupVisibility(col);
@@ -836,8 +964,9 @@ function collapseBatch(ctx) {
   if (state.groups.has(ctx.jobId)) return;
   const tasks = ctx.tasks;
   const firstEl = taskEls(tasks[0]).row;
-  const parent = document.createElement("div");
+  const parent = document.createElement("button");
   parent.className = "task-group";
+  parent.setAttribute("aria-expanded", "false");
   const caret = document.createElement("span");
   caret.className = "caret"; caret.textContent = "▶";
   const title = document.createElement("span");
@@ -879,11 +1008,16 @@ function refreshGroupSummary(g) {
 function toggleBatchGroup(g) {
   g.expanded = !g.expanded;
   g.parent.classList.toggle("open", g.expanded);
+  g.parent.setAttribute("aria-expanded", String(g.expanded));
   g.tasks.forEach((t) => taskEls(t).row.classList.toggle("group-hide", !g.expanded));
 }
 
 function refreshGroupVisibility(col) {
   const f = state.filters[col] || "all";
+  const rows = tasksOf(col);
+  const empty = document.getElementById(col + "TaskEmpty");
+  empty.hidden = rows.some((task) => !taskEls(task).row.classList.contains("hidden"));
+  empty.textContent = rows.length ? "没有符合筛选条件的任务" : "暂无" + (col === "detect" ? "检测" : "裁剪") + "任务";
   state.groups.forEach((g) => {
     if (!g.tasks.length || g.tasks[0].col !== col) return;
     const parent = g.parent;
@@ -965,6 +1099,17 @@ function finalizeTask(t, status, lines, result, error) {
   setBadge(els.badge, status);
   els.time.textContent = fmtTime(t.finishedAt);
   els.detail.textContent = (lines && lines.length) ? lines[0] : TASK_STATUS[status];
+  if (status === "success" && t.col === "trim") {
+    for (const path of result?.output_files || []) {
+      const link = document.createElement("a");
+      link.className = "task-file";
+      link.href = "/media?path=" + encodeURIComponent(path);
+      link.download = basename(path);
+      link.textContent = basename(path);
+      link.title = path;
+      els.detail.append(" ", link);
+    }
+  }
   (lines || []).forEach((l) => taskLog(t, l));
   updateTaskActions(t);
   updateColumnTotal(t.col);
@@ -1276,9 +1421,11 @@ async function runBatchDetect() {
   const files = [...state.sel];
   // 前置校验不通过时静默返回（失败反馈由任务中心 / 状态栏承担）
   if (!files.length) return;
-  if (state.jobs.batch) return;
+  if (state.jobs.batch || state.submitting.batch) return;
   const v = validateDetect(state);
-  if (v.errors.length) return;
+  if (v.errors.length) { showValidationError(v.errors, "detectDialog"); return; }
+  state.submitting.batch = true;
+  updateActions();
   setStatus("批量检测中…");
   const tasks = files.map((f, i) => addTask("detect", f, { path: f, params: v.params }, { index: i + 1 }));
   try {
@@ -1299,6 +1446,9 @@ async function runBatchDetect() {
     openSSE(data.job_id, "batch_detect");
   } catch (e) {
     tasks.forEach((t) => finalizeTask(t, "fail", ["网络错误：" + e.message]));
+  } finally {
+    state.submitting.batch = false;
+    updateActions();
   }
 }
 
@@ -1306,8 +1456,11 @@ async function runBatchTrim() {
   const files = [...state.sel];
   // 前置校验不通过时静默返回（失败反馈由任务中心 / 状态栏承担）
   if (!files.length) return;
-  if (state.jobs.batch) return;
+  if (state.jobs.batch || state.submitting.batch) return;
   if (!state.outputDir) return;
+  const outputDir = state.outputDir;
+  state.submitting.batch = true;
+  updateActions();
   // 裁剪前向后端确认检测结果仍对应当前文件（文件被替换的旧帧不参与裁剪）
   await validateDetectResults(files);
   // 批量裁剪以每个文件各自的检测结果为起点、保留到片尾，
@@ -1325,7 +1478,9 @@ async function runBatchTrim() {
   }
   // 全部文件都无检测结果时任务中心不会产生条目，用状态栏说明原因
   if (!usable) {
-    setStatus("批量裁剪未执行：选中文件均无有效检测结果，请先执行「检测」或「批量检测」");
+    setStatus("所选视频没有可用的检测起点，请先批量检测。");
+    state.submitting.batch = false;
+    updateActions();
     return;
   }
   setStatus("批量裁剪中…");
@@ -1337,14 +1492,14 @@ async function runBatchTrim() {
     const itemParams = Object.assign({}, params);
     if (frame !== null) { itemParams.start_mode = "frame"; itemParams.start_value = frame; }
     return addTask("trim", f,
-      { path: f, output_dir: state.outputDir, params: itemParams, frame, batchItem: true },
+      { path: f, output_dir: outputDir, params: itemParams, frame, batchItem: true },
       { index: i + 1 });
   });
   try {
     const res = await fetch("/api/batch/trim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ files: items, output_dir: state.outputDir, params }),
+      body: JSON.stringify({ files: items, output_dir: outputDir, params }),
     });
     const data = await res.json();
     if (!data.ok) { tasks.forEach((t) => finalizeTask(t, "fail", ["启动批量裁剪失败：" + (data.message || "")])); return; }
@@ -1354,6 +1509,9 @@ async function runBatchTrim() {
     openSSE(data.job_id, "batch_trim");
   } catch (e) {
     tasks.forEach((t) => finalizeTask(t, "fail", ["网络错误：" + e.message]));
+  } finally {
+    state.submitting.batch = false;
+    updateActions();
   }
 }
 
@@ -1506,6 +1664,9 @@ function handleJobDone(ctx, data) {
     results.forEach((r) => {
       if (r && r.file) { state.batchDetectResults[r.file] = r; state.batchRuns.add(r.file); }
     });
+    if (state.video && results.some((r) => r?.file === state.currentVideo && !r.cancelled && !r.error)) {
+      applyBatchResultForVideo(state.currentVideo);
+    }
     ctx.tasks.forEach((t, i) => {
       // 已由 file_done 终态化的跳过，避免日志重复（断线兜底时仍会补齐）
       if (t.status === "success" || t.status === "fail" || t.status === "cancelled") return;
@@ -1544,6 +1705,16 @@ function handleJobCancelled(ctx) {
 
 // ---------------- 结果展示 ----------------
 // 单视频检测完成后的副作用：结果归档到提交时的视频，仅当前视频才更新面板/播放器
+function showDetectResult(data, cached = false) {
+  const result = document.getElementById("detectResult");
+  result.hidden = !data;
+  result.classList.toggle("unmatched", !data?.detected);
+  document.getElementById("jumpDetected").hidden = !data?.detected;
+  const text = document.getElementById("detectResultText");
+  text.textContent = data?.detected ? `第 ${data.frame + 1} 帧 · ${data.timestamp.toFixed(3)} s` : "未找到匹配帧";
+  if (data && cached) text.textContent += " · 缓存";
+}
+
 function applyDetectSideEffects(data) {
   const srcPath = (data && data.path) || null;
   if (srcPath) { state.batchDetectResults[srcPath] = data; state.batchRuns.add(srcPath); }
@@ -1556,19 +1727,11 @@ function applyDetectSideEffects(data) {
     }
     return;
   }
+  showDetectResult(data);
   if (data && data.detected) {
     setParam("start_mode", "frame");
     setParam("start_value", data.frame + 1);
     Player.setDetected(data, state.currentVideo);
-    const row = rowOf("start_value");
-    if (row) {
-      const tip = document.createElement("div");
-      tip.className = "param-tip";
-      tip.textContent =
-        "已自动关联检测结果：帧 #" + (data.frame + 1) + " @ " +
-        (data.timestamp !== null && data.timestamp !== undefined ? data.timestamp.toFixed(3) : "?") + "s（可修改）";
-      if (!row.querySelector(".param-tip")) row.appendChild(tip);
-    }
     setStatus("检测完成，已自动关联裁剪起点");
   } else {
     Player.clearDetected();
@@ -1599,19 +1762,31 @@ function updateActions() {
   // 元信息未就绪（加载中 / 加载失败）时禁用依赖视频信息的操作
   const hasVideo = !!state.currentVideo && !!state.video;
   const hasSel = state.sel && state.sel.size > 0;
-  const batchBusy = !!state.jobs.batch;
+  const batchBusy = !!state.jobs.batch || state.submitting.batch;
+  const detectBusy = !!state.jobs.detect || state.submitting.detect;
+  const trimBusy = !!state.jobs.trim || state.submitting.trim;
+  const start = document.getElementById("param-start_value")?.value;
+  const readyOutput = state.outputWritable && document.getElementById("outputPath").value === state.outputDir;
   const btnDetect = document.getElementById("btnDetect");
   const btnTrim = document.getElementById("btnTrim");
   const btnSetAsStart = document.getElementById("btnSetAsStart");
   const btnSetAsEnd = document.getElementById("btnSetAsEnd");
   const btnBatchDetect = document.getElementById("btnBatchDetect");
   const btnBatchTrim = document.getElementById("btnBatchTrim");
-  if (btnDetect) btnDetect.disabled = !hasVideo || !!state.jobs.detect;
-  if (btnTrim) btnTrim.disabled = !hasVideo || !!state.jobs.trim || !state.outputDir;
+  if (btnDetect) btnDetect.disabled = !hasVideo || detectBusy;
+  if (btnTrim) btnTrim.disabled = !hasVideo || !start || trimBusy || !readyOutput;
   if (btnSetAsStart) btnSetAsStart.disabled = !hasVideo;
   if (btnSetAsEnd) btnSetAsEnd.disabled = !hasVideo;
   if (btnBatchDetect) btnBatchDetect.disabled = !hasSel || batchBusy;
-  if (btnBatchTrim) btnBatchTrim.disabled = !hasSel || batchBusy || !state.outputDir;
+  if (btnBatchTrim) btnBatchTrim.disabled = !hasSel || batchBusy || !readyOutput;
+  const hint = document.getElementById("trimHint");
+  if (hint) {
+    hint.textContent = !hasVideo ? "先从素材库打开一个视频。"
+      : !start ? "先检测或用时间轴标记起点。"
+      : !readyOutput ? "请选择可写目录，手动输入后按 Enter 应用。"
+      : trimBusy ? "正在导出，进度见任务队列。"
+      : document.getElementById("param-reencode").checked ? "重编码 · 精确到帧。" : "流复制 · 边界对齐关键帧。";
+  }
 }
 
 // ---------------- 终点参数联动（区间裁剪） ----------------
@@ -1680,9 +1855,11 @@ async function resetSettings() {
     const data = await res.json();
     if (!data.ok) return;
     const s = data.settings || {};
-    buildParamsForm(document.getElementById("detectParams"), DETECTOR_PARAMS, s.detector);
-    buildParamsForm(document.getElementById("trimParams"), TRIM_PARAMS, s.trimmer);
+    renderEditorParams(s);
     initTrimEndControls();  // 表单重建后重新绑定终点方式联动（终点默认「无」）
+    Player.clearDetected();
+    showDetectResult(null);
+    Player.syncRange();
     // 批处理 / 缓存卡片控件不随 buildParamsForm 重建，手动恢复默认
     const skipCached = document.getElementById("skipCached");
     if (skipCached) skipCached.checked = false;
@@ -1700,22 +1877,44 @@ async function resetSettings() {
   } catch (e) { /* 忽略：重置失败时页面保持原状 */ }
 }
 
+function selectTaskTab(kind) {
+  document.querySelectorAll(".queue-tab").forEach((tab) => {
+    const selected = tab.dataset.queue === kind;
+    tab.setAttribute("aria-pressed", String(selected));
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+  });
+}
+
 // ---------------- 事件绑定 ----------------
 function wireUI() {
+  for (const [button, dialog] of [["workspaceOpen", "workspaceDialog"], ["settingsOpen", "settingsDialog"], ["detectSettingsOpen", "detectDialog"]]) {
+    document.getElementById(button).addEventListener("click", () => document.getElementById(dialog).showModal());
+  }
+  document.querySelectorAll("dialog [data-close]").forEach((button) => {
+    button.addEventListener("click", () => button.closest("dialog").close());
+  });
+  document.getElementById("fileSearch").addEventListener("input", renderFileTree);
+  document.getElementById("workspaceRefresh").addEventListener("click", () => loadWorkspace(state.workspace));
   document.getElementById("workspaceLoad").addEventListener("click", () => {
-    loadWorkspace(document.getElementById("workspacePath").value.trim());
+    submitWorkspace(document.getElementById("workspacePath").value);
   });
   document.getElementById("workspacePath").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") loadWorkspace(document.getElementById("workspacePath").value.trim());
+    if (e.key === "Enter" && !e.isComposing) submitWorkspace(e.target.value);
   });
   document.getElementById("workspaceBrowse").addEventListener("click", () => openDirModal("workspace"));
   document.getElementById("outputBrowse").addEventListener("click", () => openDirModal("output"));
   document.getElementById("outputPath").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") setOutputDir(document.getElementById("outputPath").value.trim());
+    if (e.key === "Enter" && !e.isComposing) setOutputDir(e.target.value.trim());
+  });
+  document.getElementById("outputPath").addEventListener("input", () => {
+    document.getElementById("outputInfo").textContent = "按 Enter 应用目录。";
+    updateActions();
   });
 
   document.getElementById("btnDetect").addEventListener("click", runDetect);
   document.getElementById("btnTrim").addEventListener("click", runTrim);
+  document.getElementById("jumpDetected").addEventListener("click", Player.jumpToDetected);
+  document.querySelectorAll(".queue-tab").forEach((tab) => tab.addEventListener("click", () => selectTaskTab(tab.dataset.queue)));
 
   // 任务中心：筛选 chip 与「清空」按钮（两列各一套）
   ["detect", "trim"].forEach((col) => {
@@ -1740,20 +1939,24 @@ function wireUI() {
 
   // 目录弹窗
   document.getElementById("dirChoose").addEventListener("click", chooseCurrentDir);
-  document.querySelectorAll("#dirModal [data-close]").forEach((b) =>
-    b.addEventListener("click", closeDirModal)
-  );
-  document.getElementById("dirModal").addEventListener("click", (e) => {
-    if (e.target.id === "dirModal") closeDirModal();
-  });
 
   // 设置：恢复默认 + 参数变更自动保存
   document.getElementById("resetSettings").addEventListener("click", resetSettings);
-  ["detectParams", "trimParams"].forEach((id) => {
+  ["detectParams", "detectAdvanced", "trimParams"].forEach((id) => {
     const el = document.getElementById(id);
-    el.addEventListener("input", scheduleSave);
-    el.addEventListener("change", scheduleSave);
+    const saveParam = (event) => {
+      const key = event.target.dataset.key;
+      if (key && !key.startsWith("start_") && !key.startsWith("end_")) scheduleSave();
+    };
+    el.addEventListener("input", saveParam);
+    el.addEventListener("change", saveParam);
   });
+  for (const event of ["input", "change"]) {
+    document.getElementById("trimParams").addEventListener(event, () => {
+      Player.syncRange();
+      updateActions();
+    });
+  }
 
   updateActions();
 }
@@ -1769,16 +1972,7 @@ async function initApp() {
     const data = await res.json();
     if (data.ok) saved = data.settings;
   } catch (e) { /* 设置读取失败不影响使用 */ }
-  buildParamsForm(
-    document.getElementById("detectParams"),
-    DETECTOR_PARAMS,
-    (saved && saved.detector) || null,
-  );
-  buildParamsForm(
-    document.getElementById("trimParams"),
-    TRIM_PARAMS,
-    (saved && saved.trimmer) || null,
-  );
+  renderEditorParams(saved || {});
   // 裁剪起点随视频而异，不随配置恢复：启动时一律默认留空
   setParam("start_mode", "frame");
   setParam("start_value", "");
@@ -1791,22 +1985,16 @@ async function initApp() {
   initCacheSettingsUI(saved);
   initBatchWorkersUI(saved);
   wireUI();
-  window.__onTrimParamFilled = (key) => {
-    const colEl = document.getElementById("panelTaskTrim");
-    if (colEl) colEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    const row = rowOf(key || "start_value");
-    if (row) {
-      row.style.animation = "flash 1s ease 2";
-      setTimeout(() => { row.style.animation = ""; }, 2200);
-    }
-  };
   await refreshWorkspace();
   await refreshOutput();
   // 初始化总进度条：无任务时整体隐藏，避免空轨道
   updateColumnTotal("detect");
   updateColumnTotal("trim");
   updateActions();
-  setStatus("就绪");
+  if (!state.workspace) {
+    document.querySelector("#fileTree .placeholder").textContent = "打开工作目录后查看视频。";
+    setStatus("请选择工作目录");
+  }
 }
 
 document.addEventListener("DOMContentLoaded", initApp);
