@@ -15,6 +15,7 @@ const Player = (function () {
   let stepBusy = false;
   let stepPending = 0;
   let stepToken = 0;
+  let loadToken = 0;          // 视频加载代次（防止旧视频探测/抽帧响应覆盖新视频）
   let startMark = null;       // 已设为起点的帧位置 { time, frameOneBased }
   let detectedMark = null;    // { time, frameOneBased }
   let endMark = null;         // 已设为终点的帧位置 { time, frameOneBased }（区间裁剪）
@@ -124,6 +125,8 @@ const Player = (function () {
 
   // ---------------- 加载 ----------------
   function loadVideo(vpath) {
+    const token = ++loadToken;  // 本次加载代次：旧响应到达时直接丢弃
+    stepToken++;                // 作废在途的逐帧/检测跳转请求
     path = vpath;
     info = null;
     markers = [];
@@ -140,10 +143,14 @@ const Player = (function () {
     waveToken++;
     waveReqToken++;
     if (waveTimer) { clearTimeout(waveTimer); waveTimer = null; }
+    // 元信息就绪前禁用依赖它的操作（设为起点 / 终点）
+    if (els.btnSetAsStart) els.btnSetAsStart.disabled = true;
+    if (els.btnSetAsEnd) els.btnSetAsEnd.disabled = true;
     els.playerLoading.hidden = false;
     return fetch("/api/probe?path=" + encodeURIComponent(vpath))
       .then((r) => r.json())
       .then((data) => {
+        if (token !== loadToken) return null;  // 已切换到其他视频：丢弃旧响应
         if (!data.ok) {
           throw new Error(data.message || "无法解析视频");
         }
@@ -159,7 +166,13 @@ const Player = (function () {
         loadWaveform();
         return data;
       })
-      .finally(() => { els.playerLoading.hidden = true; });
+      .finally(() => {
+        if (token === loadToken) {
+          els.playerLoading.hidden = true;
+          if (els.btnSetAsStart) els.btnSetAsStart.disabled = false;
+          if (els.btnSetAsEnd) els.btnSetAsEnd.disabled = false;
+        }
+      });
   }
 
   function totalFrames() {

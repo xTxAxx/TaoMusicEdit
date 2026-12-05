@@ -203,23 +203,37 @@ async function selectVideo(vpath, rowEl) {
   document.querySelectorAll("#fileTree .tree-row.file.active").forEach((r) => r.classList.remove("active"));
   if (rowEl) rowEl.classList.add("active");
   state.currentVideo = vpath;
+  state.video = null;
+  // 起点 / 终点随视频而异：切换视频先清空，避免旧视频端点被误用于新视频
+  clearTrimRange();
   setStatus("正在加载视频…");
   try {
     await Player.loadVideo(vpath);
+    if (state.currentVideo !== vpath) return;  // 已切换到其他视频
     state.video = Player.getInfo();  // 供 validateTrim 做范围校验（时长/帧率/总帧数）
     applyBatchResultForVideo(vpath);
     setStatus("视频已加载，可开始检测或裁剪");
   } catch (e) {
+    if (state.currentVideo !== vpath) return;
     state.video = null;
     setStatus("视频加载失败");
   }
   updateActions();
 }
 
+// 清空裁剪起终点表单（切换视频时调用；检测结果命中后由 applyBatchResultForVideo 回填）
+function clearTrimRange() {
+  setParam("start_mode", "frame");
+  setParam("start_value", "");
+  setParam("end_mode", "none");
+  setParam("end_value", "");
+}
+
 // 单独打开视频时，自动匹配该视频的检测结果：
 // 优先用本次会话的批量检测结果，否则查询后端持久化缓存（刷新 / 重启后依然有效），
 // 填入 trimmer 裁剪起点 + 在播放器加载检测标记并在 panelDetect 中展示。
 async function applyBatchResultForVideo(vpath) {
+  if (state.currentVideo !== vpath) return;  // 已切换到其他视频
   let r = state.batchDetectResults[vpath] || null;
   let cached = true;
   if (!r) {
@@ -1455,11 +1469,20 @@ function handleJobCancelled(ctx) {
 }
 
 // ---------------- 结果展示 ----------------
-// 单视频检测完成后的副作用：关联裁剪起点 + 播放器标记
+// 单视频检测完成后的副作用：结果归档到提交时的视频，仅当前视频才更新面板/播放器
 function applyDetectSideEffects(data) {
-  const srcPath = (data && data.path) || state.currentVideo;
+  const srcPath = (data && data.path) || null;
   if (srcPath) { state.batchDetectResults[srcPath] = data; state.batchRuns.add(srcPath); }
-  if (data.detected) {
+  if (!srcPath || srcPath !== state.currentVideo) {
+    // 检测期间已切换到其他视频：只归档结果，不污染当前视频的起点与标记
+    if (data && data.detected) {
+      setStatus("检测完成（结果已归档到 " + (basename(srcPath) || "其他视频") + "）");
+    } else {
+      setStatus("检测完成（未命中）");
+    }
+    return;
+  }
+  if (data && data.detected) {
     setParam("start_mode", "frame");
     setParam("start_value", data.frame + 1);
     Player.setDetected(data, state.currentVideo);
@@ -1499,7 +1522,8 @@ function renderDetectResult(data, sourceTag) {
 
 // ---------------- 动作可用性（状态流转） ----------------
 function updateActions() {
-  const hasVideo = !!state.currentVideo;
+  // 元信息未就绪（加载中 / 加载失败）时禁用依赖视频信息的操作
+  const hasVideo = !!state.currentVideo && !!state.video;
   const hasSel = state.sel && state.sel.size > 0;
   const batchBusy = !!state.jobs.batch;
   const btnDetect = document.getElementById("btnDetect");
