@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Optional, Tuple
 
@@ -88,9 +89,11 @@ def validate_end_after_start(end_time: float, start_time: float) -> float:
 
 
 def validate_timestamp(value: float, media: MediaInfo, *, label: str = "时间戳") -> float:
-    """校验时间戳（秒），要求大于 0 且不超过视频总时长。"""
+    """校验时间戳（秒），要求有限、大于 0 且不超过视频总时长。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{label}必须是数字（秒）。")
+    if not math.isfinite(value):
+        raise ValidationError(f"{label}必须是有限数字（秒）。")
     if value <= 0:
         raise ValidationError(f"{label}必须大于 0。")
     if media.duration and value > media.duration:

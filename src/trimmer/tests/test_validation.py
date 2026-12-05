@@ -72,6 +72,11 @@ class TestTimestamp:
         with pytest.raises(ValidationError):
             validate_timestamp("abc", _media())
 
+    def test_non_finite_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValidationError):
+                validate_timestamp(bad, _media())
+
 
 class TestFrame:
     """帧序号校验。"""

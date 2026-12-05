@@ -20,6 +20,7 @@ import array
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import subprocess
@@ -1174,6 +1175,28 @@ def api_detect_cache_clear():
 # ---------------------------------------------------------------------------
 # Trimmer 任务
 # ---------------------------------------------------------------------------
+def _parse_int_text(raw, label: str) -> int:
+    """把输入解析为整数：拒绝小数、NaN、无穷值（避免截断帧号或 500）。"""
+    try:
+        num = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}必须是整数") from None
+    if not math.isfinite(num) or not num.is_integer():
+        raise ValueError(f"{label}必须是整数")
+    return int(num)
+
+
+def _parse_float_text(raw, label: str) -> float:
+    """把输入解析为有限浮点数：拒绝 NaN / Infinity。"""
+    try:
+        num = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}必须是数字（秒）") from None
+    if not math.isfinite(num):
+        raise ValueError(f"{label}必须是有限数字（秒）")
+    return num
+
+
 def _parse_start_value(params: dict) -> tuple[int | None, float | None]:
     """从请求参数解析裁剪起点（帧序号 / 时间戳二选一），非法时抛 ValueError。"""
     mode = params.get("start_mode", "frame")
@@ -1181,15 +1204,9 @@ def _parse_start_value(params: dict) -> tuple[int | None, float | None]:
     if raw is None or str(raw).strip() == "":
         raise ValueError("请填写裁剪起点（可先执行检测或捕获当前帧后点击「设为起点」）")
     if mode == "frame":
-        try:
-            return int(float(str(raw).strip())), None
-        except (TypeError, ValueError):
-            raise ValueError("帧序号必须是整数") from None
+        return _parse_int_text(raw, "帧序号"), None
     if mode == "timestamp":
-        try:
-            return None, float(str(raw).strip())
-        except (TypeError, ValueError):
-            raise ValueError("时间戳必须是数字（秒）") from None
+        return None, _parse_float_text(raw, "时间戳")
     raise ValueError("起点方式非法")
 
 
@@ -1210,15 +1227,9 @@ def _parse_end_point(params: dict) -> tuple[int | None, float | None]:
     if raw_empty:
         raise ValueError("已选择终点方式，请填写裁剪终点（可播放定位后点击「设为终点」捕获当前帧）")
     if mode == "frame":
-        try:
-            return int(float(str(raw).strip())), None
-        except (TypeError, ValueError):
-            raise ValueError("终点帧序号必须是整数") from None
+        return _parse_int_text(raw, "终点帧序号"), None
     if mode == "timestamp":
-        try:
-            return None, float(str(raw).strip())
-        except (TypeError, ValueError):
-            raise ValueError("终点时间戳必须是数字（秒）") from None
+        return None, _parse_float_text(raw, "终点时间戳")
     raise ValueError("终点方式非法")
 
 
@@ -1237,16 +1248,10 @@ def build_trimmer_config(path: str, params: dict, output_dir: str,
     if frame is None and timestamp is None:
         frame, timestamp = _parse_start_value(params)
     elif frame is not None:
-        try:
-            frame = int(float(frame))
-        except (TypeError, ValueError):
-            raise ValueError("帧序号必须是整数") from None
+        frame = _parse_int_text(frame, "帧序号")
         timestamp = None
     else:
-        try:
-            timestamp = float(timestamp)
-        except (TypeError, ValueError):
-            raise ValueError("时间戳必须是数字（秒）") from None
+        timestamp = _parse_float_text(timestamp, "时间戳")
         frame = None
 
     end_frame, end_timestamp = _parse_end_point(params)

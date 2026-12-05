@@ -450,6 +450,53 @@ class TestMediaRange:
         assert r.data == b""
 
 
+class TestNumericParsing:
+    """裁剪数值解析拒绝小数帧与 NaN/Infinity（TM-14）。"""
+
+    def test_frame_must_be_integer(self):
+        with pytest.raises(ValueError):
+            webui_app._parse_start_value({"start_mode": "frame", "start_value": "1.9"})
+        with pytest.raises(ValueError):
+            webui_app._parse_end_point({"end_mode": "frame", "end_value": "1.9"})
+
+    def test_non_finite_rejected(self):
+        for bad in ("Infinity", "-Infinity", "NaN", "1e400"):
+            with pytest.raises(ValueError):
+                webui_app._parse_start_value({"start_mode": "timestamp", "start_value": bad})
+            with pytest.raises(ValueError):
+                webui_app._parse_end_point({"end_mode": "timestamp", "end_value": bad})
+            with pytest.raises(ValueError):
+                webui_app._parse_start_value({"start_mode": "frame", "start_value": bad})
+
+    def test_valid_values(self):
+        assert webui_app._parse_start_value(
+            {"start_mode": "frame", "start_value": "735"}) == (735, None)
+        assert webui_app._parse_start_value(
+            {"start_mode": "timestamp", "start_value": "24.9"}) == (None, 24.9)
+        assert webui_app._parse_end_point(
+            {"end_mode": "frame", "end_value": "108000"}) == (108000, None)
+
+    def test_build_config_override_rejects_fractional_frame(self):
+        with pytest.raises(ValueError):
+            webui_app.build_trimmer_config(
+                "x.mp4", {"suffix": "_trim"}, "out", start_override={"frame": 1.9})
+        with pytest.raises(ValueError):
+            webui_app.build_trimmer_config(
+                "x.mp4", {"suffix": "_trim"}, "out",
+                start_override={"timestamp": float("nan")})
+
+    def test_api_trim_returns_400_not_500_for_bad_end(self, client, tmp_path):
+        for params in (
+            {"start_mode": "timestamp", "start_value": "10",
+             "end_mode": "timestamp", "end_value": "NaN"},
+            {"start_mode": "timestamp", "start_value": "10",
+             "end_mode": "frame", "end_value": "1.9"},
+        ):
+            r = client.post("/api/trim", json={
+                "path": _video(tmp_path), "output_dir": "out", "params": params})
+            assert r.status_code == 400
+
+
 class TestJobEventReplay:
     """任务事件回放缓冲：轮询端带游标增量拉取，与 SSE 同粒度。"""
 
