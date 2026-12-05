@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 """FFmpeg 帧提取工具单元测试。"""
+import json
+import subprocess
+
 import numpy as np
 import pytest
 
@@ -111,3 +114,56 @@ class TestExtractors:
             assert frame is not None and frame.shape[0] == 1080
             frames = ex.read_range(8.0, 9.0)
             assert len(frames) > 0
+
+
+class TestRotationMetadata:
+    """旋转元数据：探测尺寸为显示方向，单帧 reshape 与之一致（TM-10）。"""
+
+    @staticmethod
+    def _fake_proc(payload, raw: bytes = b""):
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=raw or json.dumps(payload).encode(), stderr=b"")
+
+    def _probe(self, monkeypatch, stream_extra):
+        stream = {
+            "width": 64, "height": 32, "r_frame_rate": "30/1",
+            "avg_frame_rate": "30/1", "duration": "3.0",
+            "nb_frames": "90", "codec_name": "h264", "pix_fmt": "yuv420p",
+        }
+        stream.update(stream_extra)
+        payload = {"streams": [stream], "format": {"duration": "3.0"}}
+        monkeypatch.setattr("detector.utils.ffmpeg._run",
+                            lambda cmd: self._fake_proc(payload))
+        return probe_video("x.mp4")
+
+    def test_rotation_90_swaps_display_size(self, monkeypatch):
+        info = self._probe(monkeypatch, {
+            "side_data_list": [{"side_data_type": "Display Matrix", "rotation": 90}]})
+        assert info.rotation == 90
+        assert (info.width, info.height) == (32, 64)
+
+    def test_negative_rotation_normalized(self, monkeypatch):
+        info = self._probe(monkeypatch, {
+            "side_data_list": [{"side_data_type": "Display Matrix", "rotation": -90}]})
+        assert info.rotation == 270
+        assert (info.width, info.height) == (32, 64)
+
+    def test_rotation_180_keeps_size(self, monkeypatch):
+        info = self._probe(monkeypatch, {"side_data_list": [{"rotation": 180}]})
+        assert info.rotation == 180
+        assert (info.width, info.height) == (64, 32)
+
+    def test_legacy_rotate_tag(self, monkeypatch):
+        info = self._probe(monkeypatch, {"tags": {"rotate": "90"}})
+        assert info.rotation == 90
+        assert (info.width, info.height) == (32, 64)
+
+    def test_read_frame_reshapes_to_display_size(self, monkeypatch):
+        # 解码缓冲按显示方向 (32x64) 排列，reshape 不应报错且形状正确
+        w, h = 32, 64
+        raw = bytes(w * h * 3)
+        monkeypatch.setattr("detector.utils.ffmpeg._run",
+                            lambda cmd: self._fake_proc({}, raw=raw))
+        frame = read_frame("x.mp4", 0.0, w, h)
+        assert frame is not None
+        assert frame.shape == (h, w, 3)

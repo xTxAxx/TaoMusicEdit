@@ -57,7 +57,7 @@ def _hwaccel_candidates() -> tuple:
 
 @dataclass
 class VideoInfo:
-    """视频元信息。"""
+    """视频元信息（width / height 为**显示方向**尺寸，已考虑旋转元数据）。"""
 
     path: str
     width: int
@@ -68,6 +68,8 @@ class VideoInfo:
     has_video: bool = True
     codec: str = ""
     pix_fmt: str = ""
+    #: 显示旋转角度（0 / 90 / 180 / 270）；90、270 时宽高已互换
+    rotation: int = 0
 
 
 def _run(cmd: List[str]) -> subprocess.CompletedProcess:
@@ -143,8 +145,35 @@ def _decode_args(hwaccel: str) -> List[str]:
     return []
 
 
+def _stream_rotation(stream: dict) -> int:
+    """从 ffprobe 流信息解析显示旋转角（0 / 90 / 180 / 270）。
+
+    优先读取 ``side_data_list`` 中的 display matrix ``rotation``（可能为负值，
+    如 -90 表示顺时针 90°），其次兼容旧的 ``tags.rotate``。
+    """
+    raw = None
+    for sd in stream.get("side_data_list") or []:
+        if isinstance(sd, dict) and sd.get("rotation") is not None:
+            raw = sd.get("rotation")
+            break
+    if raw is None:
+        tags = stream.get("tags") or {}
+        raw = tags.get("rotate")
+    if raw is None:
+        return 0
+    try:
+        rot = int(round(float(raw))) % 360
+    except (TypeError, ValueError):
+        return 0
+    return rot if rot in (0, 90, 180, 270) else 0
+
+
 def probe_video(video_path: str, ffprobe_path: str = "ffprobe") -> VideoInfo:
     """使用 ffprobe 读取视频元信息。
+
+    返回的 ``width`` / ``height`` 为**显示方向**尺寸：若视频带 90°/270°
+    旋转元数据（手机竖拍等），宽高会互换，与 ffmpeg 自动旋转后的解码帧、
+    浏览器 ``<video>`` 显示方向保持一致。
 
     :raises FFmpegError: ffprobe 调用失败或无法解析
     """
@@ -153,7 +182,9 @@ def probe_video(video_path: str, ffprobe_path: str = "ffprobe") -> VideoInfo:
         "-v", "error",
         "-select_streams", "v:0",
         "-show_entries",
-        "stream=width,height,r_frame_rate,avg_frame_rate,duration,nb_frames,codec_name,pix_fmt",
+        "stream=width,height,r_frame_rate,avg_frame_rate,duration,nb_frames,"
+        "codec_name,pix_fmt,side_data_list",
+        "-show_entries", "stream_tags=rotate",
         "-show_entries", "format=duration",
         "-of", "json",
         video_path,
@@ -181,6 +212,11 @@ def probe_video(video_path: str, ffprobe_path: str = "ffprobe") -> VideoInfo:
         info.height = int(s.get("height") or 0)
         info.codec = s.get("codec_name") or ""
         info.pix_fmt = s.get("pix_fmt") or ""
+        rotation = _stream_rotation(s)
+        info.rotation = rotation
+        if rotation in (90, 270):
+            # ffmpeg 解码时自动应用旋转，输出为显示方向尺寸
+            info.width, info.height = info.height, info.width
         r_fps = _parse_fps(s.get("r_frame_rate")) or _parse_fps(s.get("avg_frame_rate")) or 0.0
         info.fps = round(r_fps, 6)
         try:
@@ -370,6 +406,12 @@ class OpenCVExtractor(FrameExtractor):
         self._cap = cv2.VideoCapture(video_info.path)
         if not self._cap.isOpened():
             raise VideoDecodeError(f"OpenCV 无法打开视频: {video_info.path}")
+        # 与 FFmpeg 自动旋转保持一致：启用 OpenCV 的旋转元数据自动应用
+        try:
+            if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                self._cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        except Exception:  # 旧版本 OpenCV 无此属性时忽略
+            pass
 
     def read(self, timestamp: float) -> Optional[np.ndarray]:
         ts = max(0.0, float(timestamp))
