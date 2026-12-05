@@ -1262,8 +1262,8 @@ def run_batch_trim(job, payload: dict) -> dict:
     """批量执行视频裁剪：文件级并行（线程池），每个文件使用各自的起点。
 
     并行度见 :func:`_parallel_workers`；结果按入参顺序返回。
-    取消（cancel_event）置位后，工作线程在进度回调中抛出异常，
-    主线程随即停止等待并向上传播。
+    取消（cancel_event / file_cancel）置位后，工作线程在等待 ffmpeg 输出时
+    也能及时终止，主线程不再派发新任务。
     """
     items = payload.get("files") or []  # [{path, frame?|timestamp?, skip?}]
     params = dict(payload.get("params") or {})
@@ -1275,6 +1275,15 @@ def run_batch_trim(job, payload: dict) -> dict:
     output_dir = payload.get("output_dir") or ""
     total = len(items)
     results: list = [None] * total
+
+    class _FileCancelSignal:
+        """整任务取消或指定文件取消时均为已置位（供 FFmpegRunner 轮询）。"""
+
+        def __init__(self, index: int):
+            self._index = index
+
+        def is_set(self) -> bool:
+            return job.cancel_event.is_set() or self._index in job.file_cancel
 
     def worker(i: int, item: dict):
         """裁剪单个文件，返回 (index, result)；异常在内部收敛为错误结果。"""
@@ -1308,10 +1317,6 @@ def run_batch_trim(job, payload: dict) -> dict:
             start_override["timestamp"] = item["timestamp"]
 
         def cb(pct, sec):
-            if job.cancel_event.is_set():
-                raise KeyboardInterrupt()
-            if (i + 1) in job.file_cancel:
-                raise FileCancelled()
             job.publish("progress", {
                 "index": i + 1, "total": total, "file": path,
                 "percent": round((i + pct / 100) / total * 100, 1),
@@ -1324,13 +1329,18 @@ def run_batch_trim(job, payload: dict) -> dict:
             result = Trimmer(config).run(
                 progress_cb=cb,
                 confirm_cb=lambda p: False,  # 覆盖与否由前端 force 参数决定
-                cancel_event=job.cancel_event,
+                cancel_event=_FileCancelSignal(i + 1),
             )
             return done({
                 "file": path, "ok": True,
                 "output_files": result.output_files,
                 "message": result.message,
             })
+        except KeyboardInterrupt:
+            # FFmpegRunner 在取消信号置位后抛出：区分整单取消与单文件取消
+            if job.cancel_event.is_set():
+                raise JobCancelled() from None
+            return done({"file": path, "ok": False, "error": "已取消", "cancelled": True})
         except FileCancelled:
             return done({"file": path, "ok": False, "error": "已取消", "cancelled": True})
         except Exception as exc:  # noqa: BLE001 - 单个文件失败不中断整体

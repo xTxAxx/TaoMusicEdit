@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess
@@ -250,26 +251,61 @@ class FFmpegRunner:
                 pass
             proc.stderr.close()
 
-        thread = threading.Thread(target=_drain_stderr, daemon=True)
-        thread.start()
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
 
-        assert proc.stdout is not None
+        # 单独线程读取 stdout：主线程以短超时轮询，等待进度时也能响应取消，
+        # 并保证进度回调抛出异常时子进程仍会被终止并回收。
+        line_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def _read_stdout():
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    line_queue.put(line)
+            finally:
+                line_queue.put(None)
+
+        stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
+        stdout_thread.start()
+
         cancelled = False
+        error: Optional[BaseException] = None
         try:
-            for line in proc.stdout:
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
-                    proc.kill()
                     cancelled = True
+                    break
+                try:
+                    line = line_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if line is None:
                     break
                 seconds = self._parse_progress_line(line.strip())
                 if seconds is not None and total_duration and progress_cb:
                     pct = max(0.0, min(100.0, seconds / total_duration * 100.0))
                     progress_cb(pct, seconds)
+        except BaseException as exc:  # 进度回调异常 / 取消信号：仍须回收子进程
+            error = exc
         finally:
-            proc.stdout.close()
+            if cancelled or error is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            # 先终止子进程再 join：读取线程会在管道 EOF 后自然退出
+            stdout_thread.join()
+            try:
+                assert proc.stdout is not None
+                proc.stdout.close()
+            except OSError:
+                pass
+            return_code = proc.wait()
+            stderr_thread.join()
 
-        thread.join()
-        return_code = proc.wait()
+        if error is not None:
+            raise error
         if cancelled:
             raise KeyboardInterrupt("用户取消")
         if return_code != 0:

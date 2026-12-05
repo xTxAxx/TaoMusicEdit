@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 """FFmpeg 封装模块单元测试（不依赖真实 ffmpeg 命令）。"""
 
-from trimmer.core.ffmpeg import detect_gpu_encoder, detect_gpu_vendor
+import sys
+import threading
+import time
+
+import pytest
+
+from trimmer.core.ffmpeg import FFmpegRunner, detect_gpu_encoder, detect_gpu_vendor
 
 _AVAILABLE = {
     "libx264", "aac",
@@ -53,3 +59,37 @@ class TestDetectGpuVendor:
     def test_returns_valid_value(self):
         # 返回值必须是合法厂商或 None（未知），不应抛异常
         assert detect_gpu_vendor() in ("nvidia", "amd", "intel", None)
+
+
+class TestRunnerCancellation:
+    """取消 / 回调异常时仍须终止并回收子进程（TM-03）。"""
+
+    def _runner(self):
+        # 用当前 Python 解释器冒充 ffmpeg，运行一段「无输出」的子进程
+        return FFmpegRunner(ffmpeg=sys.executable)
+
+    def test_cancel_while_no_progress_output(self):
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            self._runner().run(
+                ["-c", "import time; time.sleep(30)"],
+                total_duration=10.0,
+                cancel_event=cancel,
+            )
+        assert time.monotonic() - started < 5.0
+
+    def test_progress_callback_exception_reaps_process(self):
+        started = time.monotonic()
+
+        def _boom(pct, sec):
+            raise RuntimeError("回调异常")
+
+        with pytest.raises(RuntimeError):
+            self._runner().run(
+                ["-c", "import time; print('out_time_us=1000000', flush=True); time.sleep(30)"],
+                total_duration=10.0,
+                progress_cb=_boom,
+            )
+        assert time.monotonic() - started < 5.0

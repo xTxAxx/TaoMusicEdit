@@ -886,6 +886,7 @@ function setTaskProgress(t, pct, summary) {
 
 function finalizeTask(t, status, lines, result, error) {
   t.status = status;
+  t.cancelling = false;
   t.progress = 100;
   t.finishedAt = Date.now();
   t.result = result || null;
@@ -910,7 +911,8 @@ function updateTaskActions(t) {
   const queued = !!(state.retryQueues[t.col] && state.retryQueues[t.col].includes(t));
   const running = ((t.status === "running" || t.status === "pending") && !!t.jobId) || queued;
   const done = t.status === "success" || t.status === "fail" || t.status === "cancelled";
-  els.interrupt.disabled = !running;
+  // 已发出中断请求但后端尚未确认终态：禁用再次中断，等待真实终态
+  els.interrupt.disabled = !running || !!t.cancelling;
   els.retry.disabled = !(done && !!t.payload);
   // 删除仅移除条目、不取消后端任务：运行中禁用，避免任务失控后无从中断
   els.del.disabled = !done;
@@ -953,14 +955,33 @@ function interruptTask(t) {
   const ctx = state.jobTasks.get(t.jobId);
   const colName = t.col === "detect" ? "检测" : "裁剪";
   if (ctx && ctx.batch && t.index) {
-    // 批量任务：单文件取消，不影响同批其他文件
+    // 批量任务：单文件取消，不影响同批其他文件。
+    // 前端不立即把行标成已取消——必须等后端确认终态（file_done/cancelled），
+    // 否则用户可能在旧 ffmpeg 进程仍在运行时重试该文件。
+    if (t.cancelling) return;
+    t.cancelling = true;
+    taskEls(t).detail.textContent = "正在中断…";
+    updateTaskActions(t);
     fetchJsonTimeout("/api/jobs/" + t.jobId + "/cancel-file", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ index: t.index }),
-    }).catch(() => {});
-    finalizeTask(t, "cancelled", ["已请求中断该文件任务"]);
-    setStatus("已请求中断「" + t.name + "」");
+    }).then((d) => {
+      if (t.status === "cancelled" || t.cancelling === false) return;  // 已由终态事件收敛
+      if (!d || !d.ok) {
+        t.cancelling = false;
+        taskEls(t).detail.textContent = "中断请求失败";
+        setStatus("中断请求失败：" + ((d && d.message) || "任务可能已结束"));
+        updateTaskActions(t);
+        return;
+      }
+      setStatus("已请求中断「" + t.name + "」，等待后台确认");
+    }).catch((e) => {
+      t.cancelling = false;
+      taskEls(t).detail.textContent = "中断请求失败";
+      setStatus("中断请求失败：" + (e && e.name === "AbortError" ? "请求超时" : (e && e.message) || "网络错误"));
+      updateTaskActions(t);
+    });
   } else {
     fetchJsonTimeout("/api/jobs/" + t.jobId + "/cancel", { method: "POST" }).catch(() => {});
     setStatus(colName + "任务已请求中断");
@@ -999,7 +1020,7 @@ function retryTask(t) {
 
 function startRetry(t) {
   t.status = "pending"; t.progress = 0; t.result = null; t.error = null; t.log = [];
-  t.finishedAt = null; t.lastStage = null;
+  t.finishedAt = null; t.lastStage = null; t.cancelling = false;
   const els = taskEls(t);
   els.row.classList.remove("done", "fail", "cancelled", "running");
   els.row.classList.add("pending");
