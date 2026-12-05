@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="176" viewBox="0 0 840 176" role="img" aria-labelledby="title">
+  <title id="title">视频裁剪流程：打开工作目录，标记保留区间，裁剪并导出</title>
+  <rect width="840" height="176" rx="20" fill="#f3f0fa"/>
+  <g fill="#fff" stroke="#ded7ea">
+    <rect x="16" y="16" width="244" height="144" rx="14"/>
+    <rect x="298" y="16" width="244" height="144" rx="14"/>
+    <rect x="580" y="16" width="244" height="144" rx="14"/>
+  </g>
+  <g fill="#fbe5ef">
+    <circle cx="138" cy="64" r="26"/>
+    <circle cx="420" cy="64" r="26"/>
+    <circle cx="702" cy="64" r="26"/>
+  </g>
+  <g fill="none" stroke="#8a2c62" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M125 56h10l3 4h13v14h-26z"/>
+    <path d="M405 65h30m-23-9v18m16-18v18m-16-9h16"/>
+    <path d="M702 53v17m-6-6 6 6 6-6m-17 3v9h22v-9"/>
+  </g>
+  <path d="M271 86h16m-6-6 6 6-6 6m272-6h16m-6-6 6 6-6 6" fill="none" stroke="#675884" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="system-ui, 'Microsoft YaHei', 'PingFang SC', sans-serif" fill="#291e3c" text-anchor="middle">
+    <g font-size="19" font-weight="700">
+      <text x="138" y="115">1. 打开工作目录</text>
+      <text x="420" y="115">2. 标记保留区间</text>
+      <text x="702" y="115">3. 裁剪并导出</text>
+    </g>
+    <g font-size="14" fill="#62546f">
+      <text x="138" y="139">选一个视频预览</text>
+      <text x="420" y="139">决定从哪开始、到哪结束</text>
+      <text x="702" y="139">在任务队列查看结果</text>
+    </g>
+  </g>
+</svg>
