@@ -149,9 +149,9 @@ class JobManager:
                 job.status = "cancelled"
                 job.publish("cancelled", {"message": "任务已取消"})
             else:
-                job.status = "done"
                 job.result = result or {}
-                job.publish("done", result or {})
+                job.status = "done"
+                job.publish("done", job.result)
         except JobCancelled:
             job.status = "cancelled"
             job.publish("cancelled", {"message": "任务已取消"})
@@ -159,8 +159,8 @@ class JobManager:
             job.status = "cancelled"
             job.publish("cancelled", {"message": "任务已取消"})
         except Exception as exc:  # noqa: BLE001 - 统一兜底并返回友好信息
-            job.status = "error"
             job.error = str(exc)
+            job.status = "error"
             job.publish("error", {"message": str(exc)})
         finally:
             self._mark_finished(job)

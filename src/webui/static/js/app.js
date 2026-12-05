@@ -209,6 +209,31 @@ function videoRows() {
   return out;
 }
 
+function onVideoNavigationKey(event) {
+  const step = event.key === "PageUp" ? -1 : event.key === "PageDown" ? 1 : 0;
+  if (!step || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const target = event.target;
+  if (target?.isContentEditable || target?.closest?.("input, select, textarea, dialog, [popover]")) return;
+
+  const rows = videoRows();
+  if (!rows.length) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  let index = rows.findIndex(({ path }) => path === state.currentVideo);
+  if (index < 0) index = step > 0 ? -1 : rows.length;
+  for (let next = index + step; next >= 0 && next < rows.length; next += step) {
+    const row = rows[next];
+    if (row.el.closest(".tree-dir:not(.open)")) continue;
+    selectVideo(row.path);
+    row.el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (target?.closest?.("#fileTree .tree-open")) {
+      row.el.querySelector(".tree-open").focus({ preventScroll: true });
+    }
+    break;
+  }
+}
+
 function toggleSelect(path) {
   if (state.sel.has(path)) state.sel.delete(path);
   else state.sel.add(path);
@@ -732,11 +757,12 @@ function finishTrim(task) {
 
 async function submitTrim(task) {
   try {
-    const data = await fetchJsonTimeout("/api/trim", {
+    const response = await fetch("/api/trim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(task.payload),
+      body: JSON.stringify({ ...task.payload, defer_media_validation: true }),
     });
+    const data = await response.json();
     if (!data.ok) {
       if (task.path === state.currentVideo && !task.cancelling) {
         const key = data.message?.includes("终点") ? "end_value"
@@ -748,9 +774,10 @@ async function submitTrim(task) {
     }
     task.jobId = data.job_id;
     state.jobs.trim = task.jobId;
-    state.jobTasks.set(task.jobId, { kind: "trim", col: "trim", batch: false, tasks: [task] });
+    const ctx = { kind: "trim", col: "trim", batch: false, tasks: [task], jobId: task.jobId };
+    state.jobTasks.set(task.jobId, ctx);
     setTaskRunning(task, task.cancelling ? "正在中断…" : "启动中…");
-    openSSE(task.jobId, "trim");
+    pollJob(ctx);
     if (task.cancelling) {
       task.cancelling = false;
       interruptTask(task);
@@ -758,7 +785,7 @@ async function submitTrim(task) {
   } catch (e) {
     try {
       if (task.cancelling && !task.jobId) finalizeTask(task, "cancelled", ["已取消（尚未开始）"]);
-      else finalizeTask(task, "fail", [e.name === "AbortError" ? "启动裁剪请求超时" : "启动裁剪失败：" + e.message]);
+      else finalizeTask(task, "fail", ["启动裁剪失败：" + e.message]);
     } finally {
       finishTrim(task);
     }
@@ -1372,18 +1399,23 @@ function applyJobStatus(ctx, d) {
   return true;
 }
 
-// 重试任务进度轮询：不再为每个重试开一条 SSE 长连接（并发重试会把浏览器
-// 同主机连接配额占满，后续任何请求都会被搁置），改用 1s 增量轮询——带游标
-// 拉取任务事件回放缓冲，逐事件喂入与 SSE 相同的渲染管线，粒度与首跑一致。
-function pollRetryJob(ctx) {
+// 单视频裁剪和重试用短请求增量读取进度，避免长连接占用后续任务的连接配额。
+function pollJob(ctx) {
+  const task = ctx.tasks[0];
+  const finish = () => ctx.retry ? finishRetryJob(ctx) : finishTrim(task);
   let errors = 0;
   const tick = async () => {
-    if (!state.jobTasks.has(ctx.jobId)) return;  // 已被外部清理
+    if (state.jobTasks.get(ctx.jobId) !== ctx) return;
     try {
       const since = ctx._pollSeq || 0;
       const d = await fetchJsonTimeout("/api/jobs/" + ctx.jobId + "?since=" + since, {}, 5000);
-      if (!state.jobTasks.has(ctx.jobId)) return;
+      if (state.jobTasks.get(ctx.jobId) !== ctx) return;
       errors = 0;
+      if (!d.ok) {
+        applyJobStatus(ctx, { status: "error", error: d.message || "任务状态不可用" });
+        finish();
+        return;
+      }
       // 逐事件回放：与 SSE 同粒度，进度条与日志去重规则看到完整事件序列，
       // 表现和首跑一致（而不是每秒只采样最新快照）
       (d.events || []).forEach((ev) => {
@@ -1391,21 +1423,24 @@ function pollRetryJob(ctx) {
         ctx._pollSeq = ev.seq;
       });
       if (applyJobStatus(ctx, d)) {
-        finishRetryJob(ctx);
+        finish();
         return;
       }
       // 尚无任何进度事件时显示已用时
-      const t = ctx.tasks[0];
       if ((d.events || []).length === 0 && !d.progress) {
-        t._pollSec = (t._pollSec || 0) + 1;
-        taskEls(t).detail.textContent =
-          (ctx.kind === "detect" ? "检测中…" : "裁剪中…") + "（" + t._pollSec + "s）";
+        ctx._pollSec = (ctx._pollSec || 0) + 1;
+        taskEls(task).detail.textContent =
+          (ctx.kind === "detect" ? "检测中…" : "裁剪中…") + "（" + ctx._pollSec + "s）";
       }
     } catch (e) {
+      if (state.jobTasks.get(ctx.jobId) !== ctx) return;
       errors++;
       if (errors >= 3) {
-        finishRetryFailure(ctx.tasks[0], "任务状态查询失败：" + e.message, ctx);
-        return;
+        if (ctx.retry) {
+          finishRetryFailure(task, "任务状态查询失败：" + e.message, ctx);
+          return;
+        }
+        taskEls(task).detail.textContent = "暂时无法查询裁剪状态，正在重连…";
       }
     }
     ctx._pollTimer = setTimeout(tick, 1000);
@@ -1445,14 +1480,13 @@ async function launchRetryJob(t) {
       return;
     }
     t.jobId = data.job_id;
-    t._pollSec = 0;
     const ctx = {
       kind: isDetect ? "detect" : "trim", col: t.col, batch: false, retry: true, tasks: [t],
       jobId: data.job_id,
     };
     state.jobTasks.set(data.job_id, ctx);
     setTaskRunning(t, "启动中…");
-    pollRetryJob(ctx);
+    pollJob(ctx);
   } catch (e) {
     const timedOut = e && e.name === "AbortError";
     finishRetryFailure(t, timedOut ? "启动请求超时（浏览器连接受限），请重试" : "网络错误：" + e.message);
@@ -1574,10 +1608,6 @@ function openSSE(jobId, kind) {
     if (settled) return;
     settled = true;
     es.close();
-    if (jobKey === "trim") {
-      finishTrim(ctx.tasks[0]);
-      return;
-    }
     state.jobs[jobKey] = null;
     state.jobTasks.delete(jobId);
     updateActions();
@@ -1955,6 +1985,7 @@ function selectTaskTab(kind) {
 
 // ---------------- 事件绑定 ----------------
 function wireUI() {
+  window.addEventListener("keydown", onVideoNavigationKey);
   for (const [button, dialog] of [["workspaceOpen", "workspaceDialog"], ["settingsOpen", "settingsDialog"], ["detectSettingsOpen", "detectDialog"]]) {
     document.getElementById(button).addEventListener("click", () => document.getElementById(dialog).showModal());
   }

@@ -103,7 +103,7 @@ test("batch sends original detections and retries keep the submitted offset", as
       tasks.push(task);
       return task;
     },
-    updateActions() {}, updateTaskActions() {}, openSSE() {}, setTaskRunning() {}, pollRetryJob() {},
+    updateActions() {}, updateTaskActions() {}, openSSE() {}, setTaskRunning() {}, pollJob() {},
   });
   vm.runInContext(`
     state.sel = new Set(["first.mp4", "second.mp4"]);

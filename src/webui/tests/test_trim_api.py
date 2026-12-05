@@ -230,6 +230,44 @@ class TestStartOffset:
         assert "终点必须大于起点" in response.json["message"]
 
 
+class TestDeferredTrimValidation:
+    def test_queued_trim_acknowledges_before_probing_media(self, client, monkeypatch, tmp_path):
+        from webui.jobs import Job
+
+        workers = []
+        probed = []
+
+        def register(kind, name, worker):
+            workers.append(worker)
+            return "trim-queued"
+
+        def probe(path):
+            probed.append(path)
+            return _media()
+
+        monkeypatch.setattr(webui_app.manager, "create", register)
+        monkeypatch.setattr(webui_app, "trimmer_probe", probe)
+        path = _video(tmp_path)
+        response = client.post("/api/trim", json={
+            "path": path, "defer_media_validation": True,
+            "params": {"start_mode": "frame", "start_value": 761, "start_offset": 10,
+                       "end_mode": "frame", "end_value": 770},
+        })
+        assert response.json == {"ok": True, "job_id": "trim-queued"}
+        assert probed == []
+
+        with pytest.raises(ValueError, match="终点必须大于起点"):
+            workers[0](Job("trim-queued", "trim", "Queued trim"))
+        assert probed == [path]
+
+    def test_queued_trim_still_rejects_malformed_offset(self, client):
+        response = client.post("/api/trim", json={
+            "defer_media_validation": True, "params": {"start_offset": "invalid"},
+        })
+        assert response.status_code == 400
+        assert "起点偏移" in response.json["message"]
+
+
 class TestBatchTrimOffset:
     @pytest.mark.parametrize("offset", [0, 10, -10])
     def test_each_video_uses_own_detection_with_shared_offset(self, monkeypatch, tmp_path, offset):

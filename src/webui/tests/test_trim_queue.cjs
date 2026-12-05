@@ -9,27 +9,26 @@ const settle = () => new Promise(setImmediate);
 
 function trimQueueHarness() {
   const elements = new Map();
-  const streams = new Map();
   const tasks = [];
   const submissions = [];
   const cancellations = [];
+  const statuses = [];
+  const timers = [];
   const field = (id) => {
     if (!elements.has(id)) elements.set(id, {});
     return elements.get(id);
   };
 
-  class FakeEventSource extends EventTarget {
-    constructor(url) {
-      super();
-      streams.set(url.split("/").at(-2), this);
-    }
-    send(type, data) { this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) })); }
-    close() { this.closed = true; }
-  }
-
   const context = vm.createContext({
     document: { getElementById: field, addEventListener() {} },
-    EventSource: FakeEventSource,
+    setTimeout: (callback) => timers.push(callback),
+    fetch: (url, options) => {
+      assert.equal(url, "/api/trim");
+      assert.equal(options.signal, undefined);
+      return new Promise((resolve) => submissions.push({
+        payload: JSON.parse(options.body), resolve: (data) => resolve({ json: async () => data }),
+      }));
+    },
   });
   vm.runInContext(source, context, { filename: "app.js" });
   const state = vm.runInContext("state", context);
@@ -40,12 +39,12 @@ function trimQueueHarness() {
       start_value: field("param-start_value").value,
       reencode: !!field("param-reencode").checked,
     } }),
-    fetchJsonTimeout: (url, opts) => {
-      if (url === "/api/trim") {
-        return new Promise((resolve) => submissions.push({ payload: JSON.parse(opts.body), resolve }));
+    fetchJsonTimeout: (url) => {
+      if (url.endsWith("/cancel")) {
+        cancellations.push(url);
+        return Promise.resolve({ ok: true });
       }
-      cancellations.push(url);
-      return Promise.resolve({ ok: true });
+      return new Promise((resolve, reject) => statuses.push({ url, resolve, reject }));
     },
     addTask: (col, path, payload) => {
       const task = { col, path, name: path, payload, status: "pending", jobId: null,
@@ -70,9 +69,13 @@ function trimQueueHarness() {
     const id = `trim-${index + 1}`;
     submissions[index].resolve({ ok: true, job_id: id });
     await settle();
-    return streams.get(id);
+    assert.equal(statuses.at(-1).url, `/api/jobs/${id}?since=0`);
+    return async (status, data = {}) => {
+      statuses.at(-1).resolve({ ok: true, status, ...data });
+      await settle();
+    };
   };
-  return { context, tasks, submissions, cancellations, select, start, field };
+  return { context, tasks, submissions, cancellations, statuses, timers, select, start, field };
 }
 
 test("single-video export queues other videos in order with their original settings", async () => {
@@ -92,18 +95,18 @@ test("single-video export queues other videos in order with their original setti
   assert.equal(submissions.length, 1);
 
   const first = await start(0);
-  first.send("done", { ok: true });
-  assert.equal(first.closed, true);
+  await first("done", { result: { ok: true } });
   assert.equal(submissions.length, 2);
   assert.deepEqual(submissions[1].payload, {
     path: "second.mp4", output_dir: "second-output", params: { start_value: "701", reencode: true },
+    defer_media_validation: true,
   });
   submissions[1].resolve({ ok: false, message: "终点必须大于起点" });
   await settle();
   assert.equal(tasks[1].status, "fail");
   assert.equal(submissions[2].payload.path, "third.mp4");
   const third = await start(2);
-  third.send("done", { ok: true });
+  await third("done", { result: { ok: true } });
   assert.equal(field("btnTrimLabel").textContent, "裁剪并导出");
   assert.equal(field("btnTrim").disabled, false);
 });
@@ -122,7 +125,7 @@ test("cancelling a waiting export removes it and the next export waits for activ
   assert.deepEqual(cancellations, ["/api/jobs/trim-1/cancel"]);
   assert.equal(submissions.length, 1);
 
-  first.send("cancelled", {});
+  await first("cancelled");
   assert.equal(submissions[1].payload.path, "third.mp4");
 });
 
@@ -140,7 +143,35 @@ test("cancel all clears waiting exports even while the active request is startin
 
   const first = await start(0);
   assert.deepEqual(cancellations, ["/api/jobs/trim-1/cancel"]);
-  first.send("cancelled", {});
+  await first("cancelled");
   assert.equal(submissions.length, 1);
   assert.equal(field("btnTrimLabel").textContent, "裁剪并导出");
+});
+
+test("four exports complete in order despite temporary status timeouts", async () => {
+  const { context, tasks, submissions, statuses, timers, select, start } = trimQueueHarness();
+  const names = ["first.mp4", "second.mp4", "third.mp4", "fourth.mp4"];
+  for (const name of names) {
+    select(name, "761");
+    context.runTrim();
+  }
+  for (const [index, name] of names.entries()) {
+    assert.equal(submissions.length, index + 1);
+    assert.equal(submissions[index].payload.path, name);
+    const complete = await start(index);
+    if (index === 0 || index === 2) {
+      await complete("running", { events: [{ seq: 1, type: "started" }] });
+      for (let attempts = 0; attempts < 3; attempts++) {
+        timers.shift()();
+        assert.equal(statuses.at(-1).url, `/api/jobs/trim-${index + 1}?since=1`);
+        statuses.at(-1).reject(new Error("status request timed out"));
+        await settle();
+        assert.equal(submissions.length, index + 1);
+      }
+      assert.match(tasks[index]._el.detail.textContent, /重连/);
+      timers.shift()();
+    }
+    await complete("done", { result: { ok: true } });
+  }
+  assert.deepEqual(tasks.map((task) => task.status), names.map(() => "success"));
 });

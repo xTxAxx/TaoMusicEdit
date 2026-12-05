@@ -1300,6 +1300,12 @@ def run_trim(job, payload: dict) -> dict:
     path = payload.get("path")
     if not path or not os.path.isfile(path):
         raise ValueError("请选择有效的视频文件")
+    if payload.get("defer_media_validation") is True:
+        if job.cancel_event.is_set():
+            raise JobCancelled()
+        message = _validate_trim_request(payload)
+        if message:
+            raise ValueError(message)
     params = payload.get("params") or {}
     output_dir = payload.get("output_dir") or ""
     config = build_trimmer_config(path, params, output_dir)
@@ -1328,7 +1334,7 @@ def run_trim(job, payload: dict) -> dict:
     }
 
 
-def _validate_trim_request(data: dict) -> str | None:
+def _validate_trim_request(data: dict, *, check_media: bool = True) -> str | None:
     """同步校验 /api/trim 请求中的起点偏移和终点，返回错误消息（合法时为 None）。
 
     - 终点方式与数值不匹配 / 数值非法：直接报错（400，含行内错误消息）；
@@ -1343,7 +1349,7 @@ def _validate_trim_request(data: dict) -> str | None:
     except ValueError as exc:
         return str(exc)
     has_end = end_frame is not None or end_timestamp is not None
-    if not has_end and not offset:
+    if not check_media or (not has_end and not offset):
         return None
     path = data.get("path") or ""
     if not path or not os.path.isfile(path):
@@ -1377,8 +1383,8 @@ def _validate_trim_request(data: dict) -> str | None:
 @app.route("/api/trim", methods=["POST"])
 def api_trim():
     data = request.get_json(force=True, silent=True) or {}
-    # 终点参数同步校验：方式冲突 / end ≤ start / 超范围 → 400 与行内错误消息
-    message = _validate_trim_request(data)
+    # 队列提交只同步检查输入格式，耗时的媒体探测留给后台任务。
+    message = _validate_trim_request(data, check_media=data.get("defer_media_validation") is not True)
     if message:
         return jsonify({"ok": False, "message": message}), 400
     jid = manager.create("trim", "视频裁剪", lambda job: run_trim(job, data))
