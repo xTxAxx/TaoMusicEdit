@@ -369,6 +369,37 @@ class TestSettingsPersistence:
         assert leftovers == []
 
 
+class TestWritableCheck:
+    """目录可写性检查不得删除已有同名文件（TM-13）。"""
+
+    def test_existing_probe_named_file_untouched(self, tmp_path):
+        legacy = tmp_path / f".webui_write_test_{os.getpid()}"
+        legacy.write_bytes(b"keep-me")
+        ok, msg = webui_app._writable(str(tmp_path))
+        assert ok is True, msg
+        assert legacy.read_bytes() == b"keep-me"
+
+    def test_concurrent_checks_leave_no_probe_files(self, tmp_path):
+        import threading
+
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(webui_app._writable(str(tmp_path))[0]))
+            for _ in range(20)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert all(results)
+        leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".webui_write_test_")]
+        assert leftovers == []
+
+    def test_missing_dir(self, tmp_path):
+        ok, msg = webui_app._writable(str(tmp_path / "nope"))
+        assert ok is False and "不存在" in msg
+
+
 class TestMediaRange:
     """/media 的 Range 语义（TM-12）。"""
 

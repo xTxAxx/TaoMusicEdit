@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -364,17 +365,30 @@ def clear_detect_cache() -> int:
 
 
 def _writable(path: str):
-    """检测目录是否可写：创建并删除一个临时文件。返回 (ok, message)。"""
+    """检测目录是否可写：独占创建并删除本次检查自己的临时文件。返回 (ok, message)。
+
+    使用 ``mkstemp`` 独占创建随机文件名，绝不触碰目录中已存在的同名文件；
+    并发检查各用各的临时文件，互不干扰。
+    """
     if not os.path.isdir(path):
         return False, "目录不存在"
-    probe = os.path.join(path, f".webui_write_test_{os.getpid()}")
     try:
-        with open(probe, "w", encoding="utf-8") as f:
-            f.write("ok")
-        os.remove(probe)
-        return True, ""
+        fd, probe = tempfile.mkstemp(dir=path, prefix=".webui_write_test_", suffix=".tmp")
     except OSError as exc:
         return False, f"目录不可写：{exc}"
+    ok, message = True, ""
+    try:
+        os.write(fd, b"ok")
+    except OSError as exc:
+        ok, message = False, f"目录不可写：{exc}"
+    finally:
+        os.close(fd)
+    try:
+        os.remove(probe)
+    except OSError as exc:
+        if ok:
+            ok, message = False, f"目录不可写（无法清理探测文件）：{exc}"
+    return ok, message
 
 
 def _video_info(path: str):
