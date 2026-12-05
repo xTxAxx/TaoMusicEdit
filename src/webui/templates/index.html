@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TaoMusicEdit · 视频工作台</title>
 <script src="/static/js/theme.js?v=2"></script>
-<link rel="stylesheet" href="/static/css/style.css?v=momoi-3">
+<link rel="stylesheet" href="/static/css/style.css?v=momoi-4">
 </head>
 <body>
 <header class="topbar">
@@ -74,6 +74,9 @@
             <button class="btn small icon-only" id="zoomOut" title="缩小时间轴" aria-label="缩小时间轴" disabled>−</button>
             <button class="btn small" id="zoomReset" title="显示完整时间轴" disabled>全览</button>
             <button class="btn small icon-only" id="zoomIn" title="放大时间轴" aria-label="放大时间轴" disabled>+</button>
+            <label class="auto-zoom" title="打开视频并找到检测帧时自动居中缩放；0 关闭，1 为全览">
+              <span>自动缩放</span><input id="autoZoomFactor" type="number" min="0" step="any" value="0" inputmode="decimal" aria-label="自动缩放倍率（0 关闭）"><span aria-hidden="true">×</span>
+            </label>
           </div>
         </div>
       </div>
@@ -114,7 +117,7 @@
           <button class="btn icon-only" id="outputBrowse" title="浏览输出目录" aria-label="浏览输出目录" aria-haspopup="dialog"><i class="icon icon-folder" aria-hidden="true"></i></button>
         </div>
       </div>
-      <div class="export-action"><p id="trimHint" class="panel-note">选择视频并设置起点后即可裁剪。</p><button class="btn primary" id="btnTrim" aria-describedby="trimHint" disabled><i class="icon icon-trim" aria-hidden="true"></i>裁剪并导出</button></div>
+      <div class="export-action"><p id="trimHint" class="panel-note">选择视频并设置起点后即可裁剪。</p><button class="btn primary" id="btnTrim" aria-describedby="trimHint" disabled><i class="icon icon-trim" aria-hidden="true"></i><span id="btnTrimLabel">裁剪并导出</span></button></div>
     </div>
   </aside>
 </div>
@@ -196,7 +199,7 @@
 </dialog>
 
 <script src="/static/js/params.js?v=studio-3"></script>
-<script src="/static/js/player.js?v=momoi-4"></script>
-<script src="/static/js/app.js?v=studio-5"></script>
+<script src="/static/js/player.js?v=momoi-5"></script>
+<script src="/static/js/app.js?v=studio-7"></script>
 </body>
 </html>

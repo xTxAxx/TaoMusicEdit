@@ -68,9 +68,9 @@ TaoMusicEdit/
 | `webui/static/css/style.css` | 工作台响应式布局，以及日间和夜间主题的颜色变量 |
 | `webui/static/js/theme.js` | 在首屏前应用主题，管理浏览器本地偏好和切换渐变 |
 | `webui/static/js/params.js` | 生成检测与裁剪参数表单并校验输入 |
-| `webui/static/js/player.js` | 视频预览、逐帧定位、波形时间轴和裁剪标记 |
-| `webui/static/js/app.js` | 连接 Flask API，管理素材、设置、任务队列与进度事件 |
-| `webui/tests/` | pytest API 测试（`test_trim_api.py`） |
+| `webui/static/js/player.js` | 视频预览、逐帧定位、波形时间轴、检测帧居中缩放和裁剪标记 |
+| `webui/static/js/app.js` | 连接 Flask API，管理素材、设置、单视频导出队列、批处理和进度事件 |
+| `webui/tests/` | pytest 后端测试（`test_*.py`）和 Node.js 前端回归测试（`test_*.cjs`） |
 | `webui/requirements.txt` | Web UI 依赖清单 |
 | `webui/_vendor/` | **vendored 依赖**（Flask 等）：运行期生成、git 忽略，由 `py -m pip install -r src/webui/requirements.txt --target src/webui/_vendor` 重建 |
 

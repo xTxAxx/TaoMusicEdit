@@ -468,6 +468,23 @@ class TestSettingsPersistence:
         assert saved["detect_cache"]["enabled"] is False
         assert saved["detector"]["color_tolerance"] == "19"
 
+    def test_timeline_auto_zoom_persists_and_rejects_invalid_values(self, client, settings_path):
+        from webui import settings as settings_mod
+
+        def factor():
+            return client.get("/api/settings").json["settings"]["timeline"]["auto_zoom"]
+
+        assert factor() == 0
+        response = client.post("/api/settings", json={"timeline": {"auto_zoom": 12.5}})
+        assert response.status_code == 200
+        for invalid in (-1, "NaN", "Infinity", True):
+            settings_mod.update({"timeline": {"auto_zoom": invalid}})
+        assert factor() == 12.5
+
+        settings_mod.update({"batch": {"workers": 3}})
+        assert factor() == 12.5
+        assert settings_mod.reset()["timeline"]["auto_zoom"] == 0
+
     def test_atomic_write_leaves_no_temp_files(self, settings_path):
         from webui import settings as settings_mod
 

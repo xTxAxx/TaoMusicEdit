@@ -11,7 +11,9 @@ const state = {
   currentVideo: null,      // 当前选中视频绝对路径
   video: null,             // 当前视频元信息（duration/fps/nb_frames），供参数范围校验
   jobs: { detect: null, trim: null, batch: null },  // 正在运行的主流程任务 job_id（单文件检测/裁剪、批量）
-  submitting: { detect: false, trim: false, batch: false },
+  submitting: { detect: false, batch: false },
+  trimQueue: [],
+  activeTrim: null,
   retryQueues: { detect: [], trim: [] },  // 重试排队：每列待派发的任务（等待中徽章）
   retryRunning: { detect: new Set(), trim: new Set() },  // 列 -> 运行中的重试任务集合（并发上限用）
   sel: new Set(),          // 批处理选择的视频路径集合
@@ -338,7 +340,7 @@ async function applyBatchResultForVideo(vpath) {
   if (r.detected && r.frame !== null && r.frame !== undefined) {
     const useAsStart = !document.getElementById("param-start_value").value;
     if (useAsStart) setStartFrame(state.video, r.frame + 1);
-    Player.setDetected(r, vpath, useAsStart);
+    Player.setDetected(r, vpath, useAsStart, readAutoZoomFactor());
     setStatus("已载入检测结果，可查看或裁剪");
   } else {
     Player.clearDetected();
@@ -691,51 +693,75 @@ async function runDetect() {
 }
 
 // ---------------- 裁剪流程 ----------------
-async function runTrim() {
-  // 前置校验不通过时静默返回（失败反馈由任务中心 / 状态栏承担，不再弹右下角提示）
-  if (state.jobs.trim || state.submitting.trim) return;
-  if (!state.currentVideo) return;
-  if (!state.outputDir) return;
+function hasQueuedTrim(path) {
+  return state.activeTrim?.path === path || state.trimQueue.some((task) => task.path === path);
+}
+
+function runTrim() {
+  const path = state.currentVideo;
+  if (!path || !state.video || !state.outputDir || hasQueuedTrim(path)) return;
   const v = validateTrim(state);
   if (v.errors.length) { showValidationError(v.errors); return; }
-  state.submitting.trim = true;
+  const task = addTask("trim", path, { path, output_dir: state.outputDir, params: v.params });
+  state.trimQueue.push(task);
+  taskEls(task).detail.textContent = "排队中…";
+  updateTaskActions(task);
+  if (state.activeTrim) setStatus("「" + task.name + "」已加入裁剪队列");
+  pumpTrimQueue();
   updateActions();
-  setStatus("裁剪中…");
-  const task = addTask("trim", state.currentVideo,
-    { path: state.currentVideo, output_dir: state.outputDir, params: v.params });
+}
+
+function pumpTrimQueue() {
+  if (state.activeTrim || !state.trimQueue.length) return;
+  const task = state.trimQueue.shift();
+  state.activeTrim = task;
+  taskEls(task).detail.textContent = "启动中…";
+  updateTaskActions(task);
+  setStatus("正在导出「" + task.name + "」…");
+  submitTrim(task);
+}
+
+function finishTrim(task) {
+  if (state.activeTrim !== task) return;
+  if (task.jobId) state.jobTasks.delete(task.jobId);
+  state.jobs.trim = null;
+  state.activeTrim = null;
+  pumpTrimQueue();
+  updateActions();
+}
+
+async function submitTrim(task) {
   try {
-    const res = await fetch("/api/trim", {
+    const data = await fetchJsonTimeout("/api/trim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: state.currentVideo,
-        output_dir: state.outputDir,
-        params: v.params,
-      }),
+      body: JSON.stringify(task.payload),
     });
-    const data = await res.json();
     if (!data.ok) {
-      // 终点参数校验失败（后端返回 400）时，在终点行内同步提示
-      if (data.message && data.message.indexOf("终点") !== -1) {
-        const endRow = rowOf("end_value");
-        if (endRow) showRowError(endRow, data.message);
-      } else if (data.message?.includes("起点偏移")) {
-        const offsetRow = rowOf("start_offset");
-        if (offsetRow) showRowError(offsetRow, data.message);
+      if (task.path === state.currentVideo && !task.cancelling) {
+        const key = data.message?.includes("终点") ? "end_value"
+          : data.message?.includes("起点偏移") ? "start_offset" : null;
+        const row = key && rowOf(key);
+        if (row) showRowError(row, data.message);
       }
-      finalizeTask(task, "fail", ["启动裁剪失败：" + (data.message || "")]);
-      return;
+      throw new Error(data.message || "未知错误");
     }
     task.jobId = data.job_id;
     state.jobs.trim = task.jobId;
     state.jobTasks.set(task.jobId, { kind: "trim", col: "trim", batch: false, tasks: [task] });
-    setTaskRunning(task, "启动中…");
+    setTaskRunning(task, task.cancelling ? "正在中断…" : "启动中…");
     openSSE(task.jobId, "trim");
+    if (task.cancelling) {
+      task.cancelling = false;
+      interruptTask(task);
+    }
   } catch (e) {
-    finalizeTask(task, "fail", ["网络错误：" + e.message]);
-  } finally {
-    state.submitting.trim = false;
-    updateActions();
+    try {
+      if (task.cancelling && !task.jobId) finalizeTask(task, "cancelled", ["已取消（尚未开始）"]);
+      else finalizeTask(task, "fail", [e.name === "AbortError" ? "启动裁剪请求超时" : "启动裁剪失败：" + e.message]);
+    } finally {
+      finishTrim(task);
+    }
   }
 }
 
@@ -1120,8 +1146,8 @@ function finalizeTask(t, status, lines, result, error) {
 
 function updateTaskActions(t) {
   const els = taskEls(t);
-  const queued = !!(state.retryQueues[t.col] && state.retryQueues[t.col].includes(t));
-  const running = ((t.status === "running" || t.status === "pending") && !!t.jobId) || queued;
+  const running = (t.status === "running" || t.status === "pending") &&
+    (!!t.jobId || state.activeTrim === t || !!waitingQueueFor(t));
   const done = t.status === "success" || t.status === "fail" || t.status === "cancelled";
   // 已发出中断请求但后端尚未确认终态：禁用再次中断，等待真实终态
   els.interrupt.disabled = !running || !!t.cancelling;
@@ -1153,17 +1179,30 @@ function finalizeItemResult(r, col) {
 }
 
 // ---------------- 中断 / 重试 ----------------
+function waitingQueueFor(task) {
+  if (task.col === "trim" && state.trimQueue.includes(task)) return state.trimQueue;
+  const queue = state.retryQueues[task.col];
+  return queue?.includes(task) ? queue : null;
+}
+
 function interruptTask(t) {
-  const queue = state.retryQueues[t.col];
-  const qi = queue ? queue.indexOf(t) : -1;
-  if (qi !== -1) {
+  const queue = waitingQueueFor(t);
+  if (queue) {
     // 排队未启动：出队即取消，无需后端参与
-    queue.splice(qi, 1);
+    queue.splice(queue.indexOf(t), 1);
     finalizeTask(t, "cancelled", ["已取消（尚未开始）"]);
     setStatus("已取消排队任务「" + t.name + "」");
+    updateActions();
     return;
   }
-  if (!t.jobId) return;
+  if (!t.jobId) {
+    if (state.activeTrim === t) {
+      t.cancelling = true;
+      taskEls(t).detail.textContent = "正在中断…";
+      updateTaskActions(t);
+    }
+    return;
+  }
   const ctx = state.jobTasks.get(t.jobId);
   const colName = t.col === "detect" ? "检测" : "裁剪";
   if (ctx && ctx.batch && t.index) {
@@ -1203,7 +1242,7 @@ function interruptTask(t) {
 
 // 「全部中断」：取消本列当前运行中的全部任务（批量、单文件与重试），
 // 逐个 job 发整单取消，终态由各自 SSE 的 cancelled 事件统一落到任务行；
-// 排队未启动的重试任务直接出队终态化
+// 排队未启动的任务直接出队终态化
 function interruptColumnAll(col) {
   const ids = [];
   ["detect", "trim", "batch"].forEach((k) => {
@@ -1216,12 +1255,16 @@ function interruptColumnAll(col) {
     if (t.jobId && !ids.includes(t.jobId)) ids.push(t.jobId);
   });
   const queue = state.retryQueues[col];
-  const queuedCount = queue.length;
-  while (queue.length) finalizeTask(queue.shift(), "cancelled", ["已取消（尚未开始）"]);
-  if (!ids.length && !queuedCount) return;
+  const waiting = queue.splice(0);
+  if (col === "trim") waiting.push(...state.trimQueue.splice(0));
+  waiting.forEach((task) => finalizeTask(task, "cancelled", ["已取消（尚未开始）"]));
+  const startingTrim = col === "trim" && state.activeTrim && !state.activeTrim.jobId;
+  if (startingTrim) interruptTask(state.activeTrim);
+  if (!ids.length && !waiting.length && !startingTrim) return;
   ids.forEach((jid) =>
     fetchJsonTimeout("/api/jobs/" + jid + "/cancel", { method: "POST" }).catch(() => {}));
   setStatus("已请求中断本列全部任务");
+  updateActions();
 }
 
 function retryTask(t) {
@@ -1531,6 +1574,10 @@ function openSSE(jobId, kind) {
     if (settled) return;
     settled = true;
     es.close();
+    if (jobKey === "trim") {
+      finishTrim(ctx.tasks[0]);
+      return;
+    }
     state.jobs[jobKey] = null;
     state.jobTasks.delete(jobId);
     updateActions();
@@ -1734,7 +1781,7 @@ function applyDetectSideEffects(data) {
   showDetectResult(data);
   if (data && data.detected) {
     setStartFrame(state.video, data.frame + 1);
-    Player.setDetected(data, state.currentVideo);
+    Player.setDetected(data, state.currentVideo, true, readAutoZoomFactor());
     setStatus("检测完成，已自动关联裁剪起点");
   } else {
     Player.clearDetected();
@@ -1767,7 +1814,8 @@ function updateActions() {
   const hasSel = state.sel && state.sel.size > 0;
   const batchBusy = !!state.jobs.batch || state.submitting.batch;
   const detectBusy = !!state.jobs.detect || state.submitting.detect;
-  const trimBusy = !!state.jobs.trim || state.submitting.trim;
+  const trimBusy = !!state.activeTrim;
+  const trimQueued = hasQueuedTrim(state.currentVideo);
   const start = document.getElementById("param-start_value")?.value;
   const readyOutput = state.outputWritable && document.getElementById("outputPath").value === state.outputDir;
   const btnDetect = document.getElementById("btnDetect");
@@ -1777,7 +1825,9 @@ function updateActions() {
   const btnBatchDetect = document.getElementById("btnBatchDetect");
   const btnBatchTrim = document.getElementById("btnBatchTrim");
   if (btnDetect) btnDetect.disabled = !hasVideo || detectBusy;
-  if (btnTrim) btnTrim.disabled = !hasVideo || !start || trimBusy || !readyOutput;
+  if (btnTrim) btnTrim.disabled = !hasVideo || !start || trimQueued || !readyOutput;
+  const trimLabel = document.getElementById("btnTrimLabel");
+  if (trimLabel) trimLabel.textContent = trimQueued ? "已提交" : trimBusy ? "加入队列" : "裁剪并导出";
   if (btnSetAsStart) btnSetAsStart.disabled = !hasVideo;
   if (btnSetAsEnd) btnSetAsEnd.disabled = !hasVideo;
   if (btnBatchDetect) btnBatchDetect.disabled = !hasSel || batchBusy;
@@ -1787,7 +1837,8 @@ function updateActions() {
     hint.textContent = !hasVideo ? "先从素材库打开一个视频。"
       : !start ? "先检测或用时间轴标记起点。"
       : !readyOutput ? "请选择可写目录，手动输入后按 Enter 应用。"
-      : trimBusy ? "正在导出，进度见任务队列。"
+      : trimQueued ? "当前视频已提交，进度见任务队列。"
+      : trimBusy ? `正在导出 · ${state.trimQueue.length} 项排队，可继续加入。`
       : document.getElementById("param-reencode").checked ? "重编码 · 精确到帧。" : "流复制 · 边界对齐关键帧。";
   }
 }
@@ -1813,6 +1864,17 @@ function initTrimRangeControls() {
 
 // ---------------- 设置自动保存（配置文件持久化） ----------------
 let settingsTimer = null;
+
+function restoreTimelineSettings(settings) {
+  document.getElementById("autoZoomFactor").value = String(settings?.timeline?.auto_zoom ?? 0);
+}
+
+function readAutoZoomFactor() {
+  const input = document.getElementById("autoZoomFactor");
+  if (!input) return 0;
+  const factor = Number(input.value);
+  return input.validity.valid && Number.isFinite(factor) && factor >= 0 ? factor : null;
+}
 
 function scheduleSave() {
   clearTimeout(settingsTimer);
@@ -1841,6 +1903,8 @@ async function saveSettings() {
         : 0,
     },
   };
+  const autoZoomFactor = readAutoZoomFactor();
+  if (autoZoomFactor !== null) payload.timeline = { auto_zoom: autoZoomFactor };
   try {
     await fetch("/api/settings", {
       method: "POST",
@@ -1859,6 +1923,7 @@ async function resetSettings() {
     if (!data.ok) return;
     const s = data.settings || {};
     renderEditorParams(s);
+    restoreTimelineSettings(s);
     initTrimRangeControls();
     Player.clearDetected();
     showDetectResult(null);
@@ -1945,6 +2010,14 @@ function wireUI() {
 
   // 设置：恢复默认 + 参数变更自动保存
   document.getElementById("resetSettings").addEventListener("click", resetSettings);
+  const autoZoomInput = document.getElementById("autoZoomFactor");
+  autoZoomInput.addEventListener("change", () => {
+    const factor = readAutoZoomFactor();
+    if (factor === null) return;
+    autoZoomInput.value = String(factor);
+    Player.zoomToDetected(factor);
+    scheduleSave();
+  });
   ["detectParams", "detectAdvanced", "trimParams"].forEach((id) => {
     const el = document.getElementById(id);
     const saveParam = (event) => {
@@ -1978,6 +2051,7 @@ async function initApp() {
     if (data.ok) saved = data.settings;
   } catch (e) { /* 设置读取失败不影响使用 */ }
   renderEditorParams(saved || {});
+  restoreTimelineSettings(saved);
   clearTrimRange();
   initTrimRangeControls();
   // 恢复持久化检测缓存：刷新 / 重启后选视频即可自动匹配上次检测结果

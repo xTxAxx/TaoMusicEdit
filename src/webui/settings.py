@@ -10,6 +10,7 @@ JSON 配置文件（``webui/settings.json``），使 Web UI 重启后自动恢�
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -70,6 +71,7 @@ def defaults() -> dict:
         "trimmer": dict(DEFAULT_TRIMMER),
         "detect_cache": dict(DEFAULT_DETECT_CACHE),
         "batch": dict(DEFAULT_BATCH),
+        "timeline": {"auto_zoom": 0},
     }
 
 
@@ -112,6 +114,15 @@ def _merge(base: dict, data: dict) -> dict:
             base["batch"]["workers"] = max(0, min(16, int(batch["workers"])))
         except (TypeError, ValueError):
             pass
+    timeline = data.get("timeline")
+    if isinstance(timeline, dict) and "auto_zoom" in timeline:
+        try:
+            factor = float(str(timeline["auto_zoom"]))
+        except ValueError:
+            pass
+        else:
+            if math.isfinite(factor) and factor >= 0:
+                base["timeline"]["auto_zoom"] = factor
     return base
 
 

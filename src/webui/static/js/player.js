@@ -395,7 +395,7 @@ const Player = (function () {
   }
 
   // ---------------- 检测标记 ----------------
-  function setDetected(data, videoPath, jump = true) {
+  function setDetected(data, videoPath, jump = true, zoomFactor = 0) {
     if (!data || !data.detected) {
       markers = [];
       detectedMark = null;
@@ -408,8 +408,8 @@ const Player = (function () {
       x: p.x, y: p.y, confidence: p.confidence, rgb: p.rgb, matched: p.matched,
     }));
     detectedMark = { time: data.timestamp, frameOneBased: data.frame + 1 };
+    if (!zoomToDetected(zoomFactor)) render();
     if (jump) jumpToDetected();
-    render();
   }
 
   function jumpToDetected() {
@@ -595,16 +595,21 @@ const Player = (function () {
   // 锚点式缩放：保持鼠标下的时间点不动，拉长/缩短可见窗口
   function zoomAt(x, factor) {
     if (!info || viewDur <= 0) return;
-    const dur = info.duration;
     const W = els.scrubber.clientWidth || 1;
     const ratio = Math.max(0, Math.min(1, x / W));
-    const anchor = viewStart + ratio * viewDur;
-    let nd = viewDur * factor;
-    nd = Math.min(dur, Math.max(viewDurMin(), nd));
-    let ns = anchor - ratio * nd;
-    ns = Math.max(0, Math.min(ns, dur - nd));
-    viewStart = ns;
-    viewDur = nd;
+    setZoomView(viewDur * factor, viewStart + ratio * viewDur, ratio);
+  }
+
+  function zoomToDetected(factor) {
+    if (!(info?.duration > 0) || !Number.isFinite(detectedMark?.time) || !Number.isFinite(factor) || factor <= 0) return false;
+    setZoomView(info.duration / factor, detectedMark.time, 0.5);
+    return true;
+  }
+
+  function setZoomView(duration, anchor, ratio) {
+    const fullDuration = info.duration;
+    viewDur = Math.min(fullDuration, Math.max(viewDurMin(), duration));
+    viewStart = Math.max(0, Math.min(anchor - ratio * viewDur, fullDuration - viewDur));
     afterViewChange();
   }
 
@@ -998,6 +1003,7 @@ const Player = (function () {
     loadVideo,
     syncRange,
     jumpToDetected,
+    zoomToDetected,
     setDetected,
     clearDetected,
     getInfo: () => info,

@@ -201,9 +201,12 @@ kbd { display: inline-grid; place-items: center; min-width: 16px; height: 17px; 
 
 .timeline-head { flex-wrap: wrap; height: auto; min-height: 43px; padding-block: 6px; }
 .timeline-tools, .zoom-tools { display: flex; align-items: center; gap: 5px; }
-.timeline-tools { min-width: 0; flex-wrap: wrap; }
+.timeline-tools { min-width: 0; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .zoom-tools { border-left: 1px solid var(--line); padding-left: 7px; }
 .zoom-tools .btn.icon-only { width: 25px; font-size: 15px; }
+.auto-zoom { display: flex; align-items: center; gap: 4px; margin-left: 2px; white-space: nowrap; color: var(--muted); font-size: 11px; }
+.auto-zoom input { width: 54px; height: 26px; padding-inline: 5px; font: 11px var(--mono); }
+.auto-zoom input:invalid { border-color: var(--end); }
 .mark-start { color: var(--start); }
 .mark-end { color: var(--end); }
 .timeline-track { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: stretch; gap: 8px; padding: 9px 11px 0; }
