@@ -243,6 +243,20 @@ async function applyBatchResultForVideo(vpath) {
     // 结果已在会话内（可能来自启动时恢复的持久化缓存）：
     // 仅当本会话真正执行过该文件的检测时，才视为「批量检测结果」，否则视为「缓存」
     cached = !state.batchRuns.has(vpath);
+    // 使用会话内结果前向后端确认文件仍未被替换 / 修改
+    const versions = await fetchFileVersions([vpath]);
+    if (state.currentVideo !== vpath) return;
+    if (versions && !resultMatchesVersion(r, versions[vpath])) {
+      delete state.batchDetectResults[vpath];
+      state.batchRuns.delete(vpath);
+      r = null;
+    }
+  }
+  if (!r) {
+    Player.clearDetected();
+    setStatus("检测结果已失效（视频文件已变化），请重新检测");
+    updateActions();
+    return;
   }
   state.batchDetectResults[vpath] = r;
   renderDetectResult(r, cached ? "缓存" : null);
@@ -267,21 +281,60 @@ async function applyBatchResultForVideo(vpath) {
   updateActions();
 }
 
-// 查询后端持久化检测缓存（单个视频）；无缓存或网络异常返回 null
-async function fetchCachedDetect(vpath) {
+// 查询后端持久化检测缓存（单个视频，限定当前检测参数）；无缓存或网络异常返回 null
+async function fetchCachedDetect(vpath, params) {
   try {
-    const res = await fetch("/api/detect-cache?path=" + encodeURIComponent(vpath));
+    const p = params || collectParams(DETECTOR_PARAMS);
+    const res = await fetch("/api/detect-cache?path=" + encodeURIComponent(vpath) +
+      "&params=" + encodeURIComponent(JSON.stringify(p)));
     const d = await res.json();
     if (d.ok && d.hit && d.result) return d.result;
   } catch (e) { /* 按无缓存处理 */ }
   return null;
 }
 
-// 启动时恢复全部检测缓存到 state.batchDetectResults，
+// 批量查询文件版本（mtime / size），用于确认检测结果仍对应当前文件
+async function fetchFileVersions(paths) {
+  try {
+    const res = await fetch("/api/file-version", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    const d = await res.json();
+    return d.ok ? d.versions : null;
+  } catch (e) {
+    return null;  // 网络异常时不阻断既有流程
+  }
+}
+
+// 结果是否仍对应当前文件（缺少版本信息视为失效，避免旧帧被复用）
+function resultMatchesVersion(r, version) {
+  if (!r || !version) return false;
+  if (r.file_mtime == null || r.file_size == null) return false;
+  return Math.abs(Number(r.file_mtime) - Number(version.mtime)) < 1e-6 &&
+    Number(r.file_size) === Number(version.size);
+}
+
+// 批量裁剪前校验内存中的检测结果：文件已被替换 / 修改的条目直接剔除
+async function validateDetectResults(files) {
+  const versions = await fetchFileVersions(files);
+  if (!versions) return;
+  files.forEach((f) => {
+    const r = state.batchDetectResults[f];
+    if (r && !resultMatchesVersion(r, versions[f])) {
+      delete state.batchDetectResults[f];
+      state.batchRuns.delete(f);
+    }
+  });
+}
+
+// 启动时恢复全部检测缓存到 state.batchDetectResults（仅当前检测参数下的有效条目），
 // 使「批量裁剪」在页面刷新后无需重新检测即可直接使用
 async function hydrateDetectCache() {
   try {
-    const res = await fetch("/api/detect-cache");
+    const params = collectParams(DETECTOR_PARAMS);
+    const res = await fetch("/api/detect-cache?params=" + encodeURIComponent(JSON.stringify(params)));
     const d = await res.json();
     if (d.ok && d.entries) Object.assign(state.batchDetectResults, d.entries);
   } catch (e) { /* 恢复失败不影响正常使用 */ }
@@ -1179,7 +1232,18 @@ async function launchRetryJob(t) {
     body = { path: t.path, params: t.payload.params };
   } else {
     const params = Object.assign({}, t.payload.params);
-    if (t.payload.frame) { params.start_mode = "frame"; params.start_value = t.payload.frame; }
+    if (t.payload.batchItem) {
+      // 批量项重试必须复用首跑的有效参数：有检测起点则以该帧为起点、裁到片尾；
+      // 无检测起点的跳过项不得回退到侧栏起点，提示先检测。
+      if (t.payload.frame == null) {
+        finishRetryFailure(t, "该文件无有效检测起点，请先执行检测后再重试");
+        return;
+      }
+      params.start_mode = "frame";
+      params.start_value = t.payload.frame;
+      delete params.end_mode;
+      delete params.end_value;
+    }
     body = { path: t.path, output_dir: t.payload.output_dir, params };
   }
   try {
@@ -1244,9 +1308,13 @@ async function runBatchTrim() {
   if (!files.length) return;
   if (state.jobs.batch) return;
   if (!state.outputDir) return;
+  // 裁剪前向后端确认检测结果仍对应当前文件（文件被替换的旧帧不参与裁剪）
+  await validateDetectResults(files);
   // 批量裁剪以每个文件各自的检测结果为起点、保留到片尾，
   // 不使用侧栏的会话级起点 / 终点，因此不做相应校验
   const params = collectParams(TRIM_PARAMS);
+  delete params.end_mode;
+  delete params.end_value;
   // 批量裁剪始终使用批量检测的输出结果作为每个文件的裁剪起点
   const items = [];
   let usable = 0;
@@ -1263,8 +1331,13 @@ async function runBatchTrim() {
   setStatus("批量裁剪中…");
   const tasks = files.map((f, i) => {
     const r = state.batchDetectResults[f];
+    const frame = (r && r.detected && r.frame !== null && r.frame !== undefined)
+      ? r.frame + 1 : null;
+    // 保存首跑的有效参数供重试复用：起终点按该视频检测帧设置，且不带终点
+    const itemParams = Object.assign({}, params);
+    if (frame !== null) { itemParams.start_mode = "frame"; itemParams.start_value = frame; }
     return addTask("trim", f,
-      { path: f, output_dir: state.outputDir, params, frame: (r && r.detected) ? r.frame + 1 : null },
+      { path: f, output_dir: state.outputDir, params: itemParams, frame, batchItem: true },
       { index: i + 1 });
   });
   try {
@@ -1429,9 +1502,10 @@ function handleJobDone(ctx, data) {
   }
   if (kind === "batch_detect") {
     const results = data.results || [];
-    const map = {};
-    results.forEach((r) => { if (r && r.file) { map[r.file] = r; state.batchRuns.add(r.file); } });
-    state.batchDetectResults = map;
+    // 合并本批结果，保留未参与本批的其他视频的有效会话结果
+    results.forEach((r) => {
+      if (r && r.file) { state.batchDetectResults[r.file] = r; state.batchRuns.add(r.file); }
+    });
     ctx.tasks.forEach((t, i) => {
       // 已由 file_done 终态化的跳过，避免日志重复（断线兜底时仍会补齐）
       if (t.status === "success" || t.status === "fail" || t.status === "cancelled") return;

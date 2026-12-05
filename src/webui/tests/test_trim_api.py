@@ -225,6 +225,79 @@ class TestBatchTrimIgnoresEnd:
         assert result["summary"]["ok"] == 1
 
 
+class TestDetectCacheParams:
+    """检测缓存按参数 + 文件版本键控（TM-05）。"""
+
+    @pytest.fixture()
+    def cache_db(self, tmp_path, monkeypatch):
+        from webui import settings as settings_mod
+
+        monkeypatch.setattr(settings_mod, "SETTINGS_PATH", str(tmp_path / "settings.json"))
+        monkeypatch.setattr(webui_app, "_DETECT_CACHE_DB", str(tmp_path / "cache.db"))
+        monkeypatch.setattr(webui_app, "_detect_db", None)
+        yield
+        conn = webui_app._detect_db
+        if conn is not None:
+            conn.close()
+        monkeypatch.setattr(webui_app, "_detect_db", None)
+
+    def _video(self, tmp_path, name="v.mp4", data=b"abc"):
+        p = tmp_path / name
+        p.write_bytes(data)
+        return str(p)
+
+    def test_params_key_changes_with_detection_params(self):
+        base = {"target_color": (247, 241, 15), "color_tolerance": 10.0}
+        k1 = webui_app._detect_params_key(base)
+        k2 = webui_app._detect_params_key({**base, "target_color": (1, 2, 3)})
+        k3 = webui_app._detect_params_key({**base, "color_tolerance": 11.0})
+        assert k1 != k2 and k1 != k3
+        # 等价的 dict 顺序不影响指纹
+        assert k1 == webui_app._detect_params_key(
+            {"color_tolerance": 10.0, "target_color": (247, 241, 15)})
+
+    def test_cache_hit_requires_same_params(self, tmp_path, cache_db):
+        path = self._video(tmp_path)
+        k1 = webui_app._detect_params_key({"target_color": (247, 241, 15)})
+        k2 = webui_app._detect_params_key({"target_color": (1, 2, 3)})
+        webui_app.store_detect_result({"detected": True, "frame": 42}, path, k1)
+        hit = webui_app.get_cached_detect_result(path, k1)
+        assert hit is not None and hit["frame"] == 42
+        assert hit["file_mtime"] is not None and hit["file_size"] is not None
+        assert webui_app.get_cached_detect_result(path, k2) is None
+
+    def test_file_version_change_invalidates(self, tmp_path, cache_db):
+        path = self._video(tmp_path, data=b"abc")
+        key = webui_app._detect_params_key({})
+        webui_app.store_detect_result({"detected": True, "frame": 1}, path, key)
+        assert webui_app.get_cached_detect_result(path, key) is not None
+        with open(path, "ab") as f:
+            f.write(b"changed")
+        assert webui_app.get_cached_detect_result(path, key) is None
+
+    def test_store_skips_when_file_changed_during_detection(self, tmp_path, cache_db):
+        path = self._video(tmp_path)
+        import os
+        st = os.stat(path)
+        key = webui_app._detect_params_key({})
+        # 检测期间文件已变化（expected 与实际不一致）：不写入
+        webui_app.store_detect_result(
+            {"detected": True, "frame": 1}, path, key,
+            expected_stat=(st.st_mtime + 1.0, st.st_size),
+        )
+        assert webui_app.get_cached_detect_result(path, key) is None
+
+    def test_list_filters_by_params(self, tmp_path, cache_db):
+        p1 = self._video(tmp_path, "a.mp4")
+        p2 = self._video(tmp_path, "b.mp4")
+        k1 = webui_app._detect_params_key({"target_color": (247, 241, 15)})
+        k2 = webui_app._detect_params_key({"target_color": (1, 2, 3)})
+        webui_app.store_detect_result({"detected": True, "frame": 1}, p1, k1)
+        webui_app.store_detect_result({"detected": True, "frame": 2}, p2, k2)
+        entries = webui_app.list_valid_detect_cache(k1)
+        assert p1 in entries and p2 not in entries
+
+
 class TestJobEventReplay:
     """任务事件回放缓冲：轮询端带游标增量拉取，与 SSE 同粒度。"""
 

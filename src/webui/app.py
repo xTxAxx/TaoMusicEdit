@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import hashlib
 import json
 import os
 import queue
@@ -129,6 +130,43 @@ def _cache_cfg() -> dict:
     return {"enabled": bool(dc.get("enabled", True)), "limit": limit}
 
 
+def _detect_params_key(overrides: dict) -> str:
+    """把有效检测参数规范化为稳定指纹，作为缓存键的一部分。
+
+    只纳入会影响检测结果的参数（颜色 / 检测点 / 阈值 / 窗口 / 步长 / 提取器），
+    hwaccel 与日志级别仅影响性能，不参与。
+    """
+    from detector.config import DetectorConfig
+
+    try:
+        cfg = DetectorConfig().with_overrides(**overrides)
+    except TypeError:
+        cfg = DetectorConfig()
+    payload = {
+        "target_color": list(cfg.target_color),
+        "points": [list(p) for p in cfg.points],
+        "confidence_threshold": round(float(cfg.confidence_threshold), 6),
+        "color_tolerance": round(float(cfg.color_tolerance), 6),
+        "scale_points": bool(cfg.scale_points),
+        "reference_resolution": list(cfg.reference_resolution),
+        "search_window": round(float(cfg.search_window), 6),
+        "initial_start": round(float(cfg.initial_start), 6),
+        "coarse_step": round(float(cfg.coarse_step), 6),
+        "fine_step": round(float(cfg.fine_step), 6),
+        "extractor": str(cfg.extractor),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _cache_record_key(path: str, params_key: str) -> str:
+    """缓存主键 = 归一化路径 + 检测参数指纹。
+
+    旧库条目只有路径、没有参数指纹，按未命中处理并自然淘汰。
+    """
+    return _norm_key(path) + "\x1f" + params_key
+
+
 def _count_detect_cache() -> int:
     """当前缓存条目数。"""
     try:
@@ -171,11 +209,13 @@ def _detect_cache_entry_valid(path: str, mtime: float, size: int) -> bool:
     return mtime == st.st_mtime and size == st.st_size
 
 
-def store_detect_result(result: dict, path: str) -> None:
+def store_detect_result(result: dict, path: str, params_key: str,
+                        expected_stat: tuple | None = None) -> None:
     """把一次检测结果写入持久化缓存（单次检测与批量检测共用）。
 
     单条 INSERT OR REPLACE 事务：原子写入，无全量重写开销。
     受配置控制：缓存关闭时不写入；设置了条目上限时按 ts 淘汰最旧条目。
+    ``expected_stat`` 为检测开始前的 (mtime, size)，用于校验检测期间文件未变。
     """
     cfg = _cache_cfg()
     if not cfg["enabled"]:
@@ -185,13 +225,15 @@ def store_detect_result(result: dict, path: str) -> None:
         st = os.stat(abs_path)
     except OSError:
         return  # 文件已消失则无需缓存
+    if expected_stat is not None and (st.st_mtime, st.st_size) != tuple(expected_stat):
+        return  # 检测期间文件被替换 / 修改：结果不再对应当前文件
     payload = json.dumps(dict(result), ensure_ascii=False)
     try:
         db = _get_detect_db()
         with _detect_cache_lock, db:
             db.execute(
                 "INSERT OR REPLACE INTO detect_cache VALUES (?,?,?,?,?,?)",
-                (_norm_key(abs_path), abs_path,
+                (_cache_record_key(abs_path, params_key), abs_path,
                  st.st_mtime, st.st_size, time.time(), payload),
             )
             if cfg["limit"] > 0:
@@ -205,8 +247,8 @@ def store_detect_result(result: dict, path: str) -> None:
         pass  # 写入失败不影响检测流程本身
 
 
-def get_cached_detect_result(path: str) -> dict | None:
-    """读取单个视频的有效缓存结果；文件变化、缓存停用或无记录返回 None。"""
+def get_cached_detect_result(path: str, params_key: str) -> dict | None:
+    """读取单个视频的有效缓存结果；文件变化、缓存停用、参数不同或无记录返回 None。"""
     if not _cache_cfg()["enabled"]:
         return None
     abs_path = os.path.abspath(path)
@@ -215,7 +257,7 @@ def get_cached_detect_result(path: str) -> dict | None:
         with _detect_cache_lock:
             row = db.execute(
                 "SELECT orig_path, mtime, size, result FROM detect_cache WHERE key=?",
-                (_norm_key(abs_path),),
+                (_cache_record_key(abs_path, params_key),),
             ).fetchone()
     except sqlite3.Error:
         return None
@@ -229,11 +271,17 @@ def get_cached_detect_result(path: str) -> dict | None:
     except ValueError:
         return None
     result["file"] = orig_path  # 统一带上 file 字段，方便批处理流程复用
+    result["file_mtime"] = mtime
+    result["file_size"] = size
+    result["params_key"] = params_key
     return result
 
 
-def list_valid_detect_cache() -> dict:
-    """返回所有有效缓存条目 {原始路径: 结果}；顺带清理源文件已消失的孤儿记录。"""
+def list_valid_detect_cache(params_key: str | None = None) -> dict:
+    """返回所有有效缓存条目 {原始路径: 结果}；顺带清理源文件已消失的孤儿记录。
+
+    ``params_key`` 非空时只返回该检测参数指纹下的条目（旧库条目自动视为未命中）。
+    """
     if not _cache_cfg()["enabled"]:
         return {}
     try:
@@ -247,6 +295,8 @@ def list_valid_detect_cache() -> dict:
     entries: dict = {}
     stale_keys: list = []
     for key, orig_path, mtime, size, payload in rows:
+        if params_key is not None and key.rsplit("\x1f", 1)[-1] != params_key:
+            continue  # 检测参数不同：不参与当前参数下的恢复
         # 源文件已删除 / 移动：记录待清理的孤儿条目
         if not os.path.isfile(orig_path):
             stale_keys.append(key)
@@ -259,6 +309,9 @@ def list_valid_detect_cache() -> dict:
             stale_keys.append(key)
             continue
         result["file"] = orig_path
+        result["file_mtime"] = mtime
+        result["file_size"] = size
+        result["params_key"] = key.rsplit("\x1f", 1)[-1]
         entries[orig_path] = result
     if stale_keys:
         try:
@@ -844,6 +897,12 @@ def run_detect(job, payload: dict) -> dict:
     if not path or not os.path.isfile(path):
         raise ValueError("请选择有效的视频文件")
     overrides = build_detector_overrides(payload.get("params") or {})
+    params_key = _detect_params_key(overrides)
+    try:
+        st = os.stat(path)
+        expected = (st.st_mtime, st.st_size)
+    except OSError:
+        expected = None
 
     def cb(stage, progress, message):
         if job.cancel_event.is_set():
@@ -857,7 +916,10 @@ def run_detect(job, payload: dict) -> dict:
     })  # 与批量路径的逐文件准备事件对齐，任务行日志粒度一致
     result = _detect_one(path, overrides, progress_cb=cb)
     result["path"] = path
-    store_detect_result(result, path)  # 写入持久化缓存，刷新 / 重启后可复用
+    result["params_key"] = params_key
+    if expected is not None:
+        result["file_mtime"], result["file_size"] = expected
+    store_detect_result(result, path, params_key, expected_stat=expected)
     return result
 
 
@@ -902,6 +964,7 @@ def run_batch_detect(job, payload: dict) -> dict:
     """
     files = payload.get("files") or []
     overrides = build_detector_overrides(payload.get("params") or {})
+    params_key = _detect_params_key(overrides)
     skip_cached = bool(payload.get("skip_cached"))
     total = len(files)
     results: list = [None] * total
@@ -928,12 +991,18 @@ def run_batch_detect(job, payload: dict) -> dict:
         if not path or not os.path.isfile(path):
             return done({"file": path, "detected": False, "error": "文件不存在"})
 
-        # 跳过已缓存：命中有效缓存则直接出结果，不做实际检测
+        # 跳过已缓存：仅在检测参数与文件版本都匹配时直接出结果
         if skip_cached:
-            cached = get_cached_detect_result(path)
+            cached = get_cached_detect_result(path, params_key)
             if cached is not None:
                 cached["skipped"] = True
                 return done(cached)
+
+        try:
+            st = os.stat(path)
+            expected = (st.st_mtime, st.st_size)
+        except OSError:
+            expected = None
 
         def cb(stage, progress, message):
             if job.cancel_event.is_set():
@@ -949,7 +1018,10 @@ def run_batch_detect(job, payload: dict) -> dict:
         try:
             r = _detect_one(path, overrides, progress_cb=cb)
             r["file"] = path
-            store_detect_result(r, path)  # 每个文件完成即写缓存，中断不丢已完成部分
+            r["params_key"] = params_key
+            if expected is not None:
+                r["file_mtime"], r["file_size"] = expected
+            store_detect_result(r, path, params_key, expected_stat=expected)
             return done(r)
         except FileCancelled:
             return done({"file": path, "detected": False, "error": "已取消", "cancelled": True})
@@ -1004,18 +1076,52 @@ def api_batch_detect():
 def api_detect_cache():
     """查询检测结果缓存。
 
-    - 带 ``path`` 参数：返回该单个视频的有效缓存（文件变化视为无效）。
-    - 不带参数：返回所有有效缓存条目（``{路径: 结果}``），用于启动时整体恢复。
+    - 带 ``path`` 参数：返回该单个视频在当前检测参数下的有效缓存
+      （参数不同或文件变化均视为未命中）。
+    - 不带参数：返回当前检测参数下的全部有效缓存条目（``{路径: 结果}``）。
+
+    ``params`` 为前端检测参数 JSON（与 /api/detect 的 params 同构）。
     """
+    params_key = None
+    raw_params = request.args.get("params")
+    if raw_params:
+        try:
+            pd = json.loads(raw_params)
+            overrides = build_detector_overrides(pd if isinstance(pd, dict) else {})
+            params_key = _detect_params_key(overrides)
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "message": "检测参数格式非法"}), 400
     path = request.args.get("path", "").strip()
     if path:
         if not os.path.isfile(path):
             return jsonify({"ok": False, "message": "文件不存在"}), 404
-        result = get_cached_detect_result(path)
+        result = get_cached_detect_result(path, params_key) if params_key else None
         return jsonify({"ok": True, "hit": result is not None,
                         "result": result})
-    # 全量查询：仅返回源文件仍存在且未变化的条目，并顺带清理孤儿记录
-    return jsonify({"ok": True, "entries": list_valid_detect_cache()})
+    # 全量查询：仅返回源文件仍存在且未变化、且参数匹配的条目
+    entries = list_valid_detect_cache(params_key) if params_key is not None else {}
+    return jsonify({"ok": True, "entries": entries})
+
+
+@app.route("/api/file-version", methods=["POST"])
+def api_file_version():
+    """返回若干文件的当前版本标识（mtime / size），供前端校验检测结果是否仍有效。
+
+    请求体 ``{"paths": [绝对路径, ...]}``；文件不存在时对应值为 null。
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    paths = data.get("paths") or []
+    versions: dict = {}
+    for p in paths:
+        if not isinstance(p, str) or not p:
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            versions[p] = None
+            continue
+        versions[p] = {"mtime": st.st_mtime, "size": st.st_size}
+    return jsonify({"ok": True, "versions": versions})
 
 
 @app.route("/api/detect-cache/config", methods=["GET"])
