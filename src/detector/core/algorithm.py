@@ -261,6 +261,11 @@ def detect_offset(
     4. 精确阶段
        在细化区间内逐帧扫描（经由 ``scan_frames`` 回调），
        定位**最后一个**满足条件的目标帧（颜色区域结尾）。
+
+    .. note::
+       粗扫未命中时的兜底细扫以 ``fine_step`` 为采样粒度：短于 ``fine_step``
+       且完全落在两个采样点之间的颜色片段不可观测。需要更高时间分辨率时，
+       请减小 ``fine_step``（不得大于 ``coarse_step``）。
     """
     if coarse_step <= 0 or fine_step <= 0:
         raise ValueError("coarse_step / fine_step 必须大于 0")

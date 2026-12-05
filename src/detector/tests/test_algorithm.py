@@ -297,6 +297,11 @@ class TestOffsetFallbackLastSegment:
         assert res.detected is True
         assert res.target_frame.frame_index == 100  # 窗口末端 10s
 
+    def test_segment_shorter_than_fine_step_not_observable(self):
+        # 兜底采样粒度为 fine_step=1s：[1.2,1.4) 完全落在采样点之间，不可观测
+        res = self._run([(1.2, 1.4)])
+        assert res.detected is False
+
     def test_fallback_progress_monotonic(self):
         stages = []
         self._run([(1.0, 2.0), (6.0, 7.0)],
